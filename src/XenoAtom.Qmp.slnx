@@ -12,6 +12,11 @@
     <File Path="dotnet-releaser.toml" />
     <File Path="global.json" />
   </Folder>
+  <Folder Name="/samples/">
+    <File Path="../samples/Directory.Build.props" />
+    <File Path="../samples/Directory.Build.targets" />
+    <Project Path="../samples/HelloQmp/HelloQmp.csproj" />
+  </Folder>
   <Project Path="XenoAtom.Qmp.AotSmoke/XenoAtom.Qmp.AotSmoke.csproj" />
   <Project Path="XenoAtom.Qmp.Tests/XenoAtom.Qmp.Tests.csproj" />
   <Project Path="XenoAtom.Qmp/XenoAtom.Qmp.csproj" />
