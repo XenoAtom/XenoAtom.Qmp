@@ -16,21 +16,31 @@ namespace XenoAtom.Qmp;
 internal sealed class EventQueue(int maxCount, int maxLength)
 {
     private readonly Channel<(QmpEvent Event, int Length)> _channel = Channel.CreateUnbounded<(QmpEvent, int)>(new UnboundedChannelOptions { SingleWriter = true });
+    private readonly Lock _lock = new();
     private long _length;
     private long _droppedCount;
     private bool _hasReader;
 
     /// <summary>Gets how many events nobody has read in time.</summary>
-    internal long DroppedCount => Interlocked.Read(ref _droppedCount);
+    internal long DroppedCount
+    {
+        get
+        {
+            lock (_lock) return _droppedCount;
+        }
+    }
 
     /// <summary>Adds an event. One thread at a time does it.</summary>
     /// <param name="item">The event.</param>
     /// <param name="length">The length of its message in bytes.</param>
     internal void Add(QmpEvent item, int length)
     {
-        Interlocked.Add(ref _length, length);
-        _channel.Writer.TryWrite((item, length));
-        while ((_channel.Reader.Count > maxCount || Interlocked.Read(ref _length) > maxLength) && TryTake(out _)) Interlocked.Increment(ref _droppedCount);
+        lock (_lock)
+        {
+            _channel.Writer.TryWrite((item, length));
+            _length += length;
+            while ((_channel.Reader.Count > maxCount || _length > maxLength) && TryTake(out _)) _droppedCount++;
+        }
     }
 
     /// <summary>Says that no event follows. The reader still gets those that wait.</summary>
@@ -60,9 +70,13 @@ internal sealed class EventQueue(int maxCount, int maxLength)
 
     private bool TryTake([MaybeNullWhen(false)] out QmpEvent item)
     {
-        var isTaken = _channel.Reader.TryRead(out var first);
-        Interlocked.Add(ref _length, -first.Length);
-        item = first.Event;
-        return isTaken;
+        // The event and its length go together: in between, the queue would seem to be full, and drop the next one.
+        lock (_lock)
+        {
+            var isTaken = _channel.Reader.TryRead(out var first);
+            _length -= first.Length;
+            item = first.Event;
+            return isTaken;
+        }
     }
 }

@@ -2,6 +2,7 @@
 // Licensed under the BSD-Clause 2 license.
 // See license.txt file in the project root for full license information.
 
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -168,6 +169,33 @@ public sealed class ConnectionTests
         await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await client.ScreendumpAsync(text).WaitAsync(TestTime.Limit));
         Assert.IsFalse(stream.HasCommand);
         Assert.IsTrue(client.IsConnected);
+    }
+
+    [TestMethod]
+    public async Task Newest_event_always_has_a_place()
+    {
+        // There is place for one of these events. So each one that comes drops the one before it, except when the reader has that one already.
+        const int count = 300_000;
+        var queue = new EventQueue(maxCount: 10, maxLength: 100);
+        var reading = Task.Run(async () =>
+        {
+            var isRead = new bool[count];
+            await foreach (var item in queue.ReadAsync(CancellationToken.None)) isRead[int.Parse(item.Name, CultureInfo.InvariantCulture)] = true;
+            return isRead;
+        });
+
+        var hasDropped = new bool[count];
+        for (var i = 0; i < count; i++)
+        {
+            var before = queue.DroppedCount;
+            queue.Add(new QmpEvent(i.ToString(CultureInfo.InvariantCulture), null, null), 60);
+            hasDropped[i] = queue.DroppedCount != before;
+        }
+        queue.Complete(null);
+
+        var all = await reading.WaitAsync(TestTime.Limit);
+        Assert.IsTrue(all[^1]);
+        for (var i = 1; i < count; i++) Assert.AreNotEqual(hasDropped[i], all[i - 1], $"The event {i} came, and the one before it was {(all[i - 1] ? "read, but another one was dropped" : "neither read nor dropped")}.");
     }
 
     [TestMethod]
