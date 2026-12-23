@@ -17,6 +17,7 @@
     <Authors>Alexandre Mutel</Authors>
     <PackageTags>qemu;qmp;virtual-machine;virtualization;vm;automation;nativeaot</PackageTags>
     <PackageReadmeFile>readme.md</PackageReadmeFile>
+    <PackageIcon>XenoAtom.Qmp.png</PackageIcon>
     <PackageProjectUrl>https://github.com/XenoAtom/XenoAtom.Qmp</PackageProjectUrl>
     <PackageLicenseExpression>BSD-2-Clause</PackageLicenseExpression>
     <!--Add support for sourcelink-->
@@ -27,6 +28,7 @@
 
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)../../readme.md" Pack="true" PackagePath="/" />
+    <None Include="$(MSBuildThisFileDirectory)../../img/XenoAtom.Qmp.png" Pack="true" PackagePath="/" />
   </ItemGroup>
 
   <ItemGroup>

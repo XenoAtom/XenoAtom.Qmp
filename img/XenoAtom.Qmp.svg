@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">XenoAtom.Qmp</title>
+  <desc id="desc">A blue machine, and an orange pointer that enters it from outside and controls it. Together they are the letter Q.</desc>
+  <!-- After a change, export the PNG: inkscape XenoAtom.Qmp.svg -o XenoAtom.Qmp.png -w 512 -h 512 -->
+  <defs>
+    <!-- The light comes from above, the same for both. -->
+    <linearGradient id="machine" x1="130" y1="16" x2="300" y2="464" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5AD4FF"/>
+      <stop offset="0.45" stop-color="#2296FD"/>
+      <stop offset="1" stop-color="#1149D1"/>
+    </linearGradient>
+    <linearGradient id="program" x1="230" y1="190" x2="400" y2="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFBE42"/>
+      <stop offset="0.45" stop-color="#FF8A25"/>
+      <stop offset="1" stop-color="#F04424"/>
+    </linearGradient>
+    <!-- The way in: the corner of the machine and the space around the pointer are cut out, so they have the color of any background. -->
+    <mask id="entry" x="0" y="0" width="512" height="512" maskUnits="userSpaceOnUse">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <path d="M192 192L496 304L496 496L304 496Z" fill="#000000" stroke="#000000" stroke-width="88" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <!-- The edges of the machine lie between two pixels at 32 x 32. -->
+  <path d="M144 16H336A128 128 0 0 1 464 144V336A128 128 0 0 1 336 464H144A128 128 0 0 1 16 336V144A128 128 0 0 1 144 16ZM144 96A48 48 0 0 0 96 144V336A48 48 0 0 0 144 384H336A48 48 0 0 0 384 336V144A48 48 0 0 0 336 96Z" fill="url(#machine)" fill-rule="evenodd" mask="url(#entry)"/>
+  <path d="M192 192L496 304L364 364L304 496Z" fill="url(#program)" stroke="url(#program)" stroke-width="24" stroke-linejoin="round"/>
+</svg>
