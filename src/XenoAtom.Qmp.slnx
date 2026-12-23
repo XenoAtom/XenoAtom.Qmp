@@ -4,6 +4,7 @@
     <File Path="../.gitattributes" />
     <File Path="../.gitignore" />
     <File Path="../AGENTS.md" />
+    <File Path="../eng/PackageTest.cs" />
     <File Path="../license.txt" />
     <File Path="../readme.md" />
     <File Path="Directory.Build.props" />
