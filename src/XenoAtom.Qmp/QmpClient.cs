@@ -292,7 +292,7 @@ public sealed class QmpClient : IAsyncDisposable
     /// <exception cref="QmpConnectionException">The connection has ended. Nobody knows whether QEMU has run the command.</exception>
     /// <exception cref="QmpProtocolException">QEMU has sent something that is not QMP, or more than <see cref="QmpClientOptions.MaxMessageBytes"/>. This ends the connection.</exception>
     public async Task<QmpVmStatus> QueryStatusAsync(CancellationToken cancellationToken = default)
-        => QmpVmStatus.Read(await ExecuteAsync("query-status", cancellationToken).ConfigureAwait(false));
+        => QmpVmStatus.Read(await SendAsync("query-status", writeArguments: null, _commandTimeout, cancellationToken, static result => QmpVmStatus.Read(result)).ConfigureAwait(false));
 
     /// <summary>
     /// Asks which commands this QEMU has (<c>query-commands</c>).
@@ -301,13 +301,7 @@ public sealed class QmpClient : IAsyncDisposable
     /// <returns>The names of the commands.</returns>
     /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
     public async Task<IReadOnlyList<string>> QueryCommandsAsync(CancellationToken cancellationToken = default)
-    {
-        var result = await ExecuteAsync("query-commands", cancellationToken).ConfigureAwait(false);
-        if (result.ValueKind != JsonValueKind.Array) throw new QmpProtocolException("The answer to 'query-commands' is no list.");
-        var names = new List<string>(result.GetArrayLength());
-        foreach (var command in result.EnumerateArray()) names.Add(command.TryGetString("name"u8) ?? throw new QmpProtocolException("The answer to 'query-commands' has a command without a name."));
-        return names;
-    }
+        => QmpMessage.ReadCommandNames(await SendAsync("query-commands", writeArguments: null, _commandTimeout, cancellationToken, static result => QmpMessage.ReadCommandNames(result)).ConfigureAwait(false));
 
     /// <summary>
     /// Asks for the description of all commands, events and types of this QEMU (<c>query-qmp-schema</c>).
@@ -514,16 +508,21 @@ public sealed class QmpClient : IAsyncDisposable
         }
     }
 
-    private Task<JsonElement> SendAsync(string command, Action<Utf8JsonWriter>? writeArguments, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <summary>Sends a command and waits for its answer.</summary>
+    /// <param name="command">The name of the command.</param>
+    /// <param name="writeArguments">Writes the arguments, or <see langword="null"/>.</param>
+    /// <param name="timeout">How long to wait.</param>
+    /// <param name="cancellationToken">Stops to wait.</param>
+    /// <param name="checkResult">Throws a <see cref="QmpProtocolException"/> when the result has the wrong form. The reader calls it, so that this ends the connection like everything else that is not QMP.</param>
+    private Task<JsonElement> SendAsync(string command, Action<Utf8JsonWriter>? writeArguments, TimeSpan timeout, CancellationToken cancellationToken, Action<JsonElement>? checkResult = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
         var id = $"qmp-{Interlocked.Increment(ref _lastId)}";
-        return SendAsync(command, id, QmpMessage.WriteCommand(command, id, writeArguments), timeout, cancellationToken);
+        return SendAsync(new PendingCommand(command, checkResult), id, QmpMessage.WriteCommand(command, id, writeArguments), timeout, cancellationToken);
     }
 
-    private async Task<JsonElement> SendAsync(string command, string id, byte[] message, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<JsonElement> SendAsync(PendingCommand pending, string id, byte[] message, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var pending = new PendingCommand(command);
         lock (_lock)
         {
             ThrowIfEnded();
@@ -541,7 +540,7 @@ public sealed class QmpClient : IAsyncDisposable
         catch (OperationCanceledException exception)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new TimeoutException($"QEMU has not answered '{command}' within {timeout.TotalSeconds:0.###} s.", exception);
+            throw new TimeoutException($"QEMU has not answered '{pending.Command}' within {timeout.TotalSeconds:0.###} s.", exception);
         }
         finally
         {
@@ -635,11 +634,16 @@ public sealed class QmpClient : IAsyncDisposable
             throw new QmpProtocolException(hasResult ? "QEMU has sent an answer without the number of its command." : $"QEMU could not read a command: {result.TryGetString("desc"u8)}");
         }
 
+        var errorClass = result.TryGetString("class"u8);
+        var description = result.TryGetString("desc"u8);
+        if (!hasResult && (errorClass is null || description is null)) throw new QmpProtocolException("QEMU has sent an error without its class or its description.");
+
+        // A command that is not there any more was cancelled. The others stay until their call removes them, so that a fault in here ends this call, too.
         PendingCommand? pending;
-        lock (_lock) _pending.Remove(id, out pending);
-        pending?.Answer.TrySetResult(hasResult
-            ? new Answer(result.Clone(), Error: null)
-            : new Answer(default, new QmpCommandException(result.TryGetString("class"u8) ?? "GenericError", result.TryGetString("desc"u8) ?? "", pending.Command)));
+        lock (_lock) _pending.TryGetValue(id, out pending);
+        if (pending is null) return;
+        if (hasResult) pending.CheckResult?.Invoke(result);
+        pending.Answer.TrySetResult(hasResult ? new Answer(result.Clone(), Error: null) : new Answer(default, new QmpCommandException(errorClass!, description!, pending.Command)));
     }
 
     /// <summary>Ends the calls that wait, each one with an exception of its own. The caller has the lock.</summary>
@@ -692,9 +696,11 @@ public sealed class QmpClient : IAsyncDisposable
     private static TimeoutException CreateConnectTimeout(QmpClientOptions options, Exception exception)
         => new($"QEMU has not answered within {options.ConnectTimeout.TotalSeconds:0.###} s. It serves one client at a time, so another program can be connected.", exception);
 
-    private sealed class PendingCommand(string command)
+    private sealed class PendingCommand(string command, Action<JsonElement>? checkResult)
     {
         public string Command => command;
+
+        public Action<JsonElement>? CheckResult => checkResult;
 
         /// <summary>Gets the answer. An error is a normal value here: nobody looks at it when the call was cancelled at the same time.</summary>
         public TaskCompletionSource<Answer> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

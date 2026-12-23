@@ -37,7 +37,10 @@ internal sealed class FakeQemuStream : Stream
     public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
 
     /// <summary>Sends a line to the client.</summary>
-    public void Send(string line) => _incoming.Writer.TryWrite(Encoding.UTF8.GetBytes(line + "\r\n"));
+    public void Send(string line) => Send(Encoding.UTF8.GetBytes(line + "\r\n"));
+
+    /// <summary>Sends bytes to the client.</summary>
+    public void Send(byte[] bytes) => _incoming.Writer.TryWrite(bytes);
 
     /// <summary>Answers a command.</summary>
     public void Answer(string id, string result = "{}") => Send($$"""{"return": {{result}}, "id": "{{id}}"}""");

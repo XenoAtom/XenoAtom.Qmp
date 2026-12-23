@@ -5,7 +5,10 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace XenoAtom.Qmp.Tests;
 
@@ -126,7 +129,8 @@ public sealed class ConnectionTests
                     break;
                 }
             }
-            await Assert.ThrowsExactlyAsync<TimeoutException>(() => QmpClient.ConnectAsync(listener.LocalEndPoint!, new QmpClientOptions { ConnectTimeout = TimeSpan.FromMilliseconds(100) }).WaitAsync(TestTime.Limit));
+            // The limit of the test is outside, because its exception is the same.
+            await Assert.ThrowsExactlyAsync<TimeoutException>(() => QmpClient.ConnectAsync(listener.LocalEndPoint!, new QmpClientOptions { ConnectTimeout = TimeSpan.FromMilliseconds(100) })).WaitAsync(TestTime.Limit);
         }
         finally
         {
@@ -149,13 +153,14 @@ public sealed class ConnectionTests
     [DataRow("{}")]
     [DataRow("""{"running": "yes", "status": "running"}""")]
     [DataRow("""{"running": true, "status": null}""")]
-    public async Task Status_that_nobody_can_read_is_a_fault_of_the_protocol(string status)
+    public async Task Status_that_nobody_can_read_ends_the_connection(string status)
     {
         using var stream = new FakeQemuStream();
         await using var client = await QmpClient.ConnectAsync(stream);
         var call = client.QueryStatusAsync();
         stream.Answer(await stream.ReadCommandAsync("query-status"), status);
         await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => call.WaitAsync(TestTime.Limit));
+        Assert.IsFalse(client.IsConnected);
     }
 
     [TestMethod]
@@ -169,6 +174,85 @@ public sealed class ConnectionTests
         await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await client.ScreendumpAsync(text).WaitAsync(TestTime.Limit));
         Assert.IsFalse(stream.HasCommand);
         Assert.IsTrue(client.IsConnected);
+    }
+
+    [TestMethod]
+    [DataRow("\"a\uFFFFb\"")]
+    [DataRow("\"a\U0001FFFEb\"")]
+    [DataRow("""
+        "a\uFFFFb"
+        """)]
+    [DataRow("""
+        "a\ud800b"
+        """)]
+    [DataRow("""
+        "a\udc00b"
+        """)]
+    [DataRow("""
+        "a\ud83d\u0061"
+        """)]
+    public async Task Text_that_a_converter_writes_by_itself_is_checked_too(string json)
+    {
+        using var stream = new FakeQemuStream();
+        await using var client = await QmpClient.ConnectAsync(stream);
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => client.ExecuteAsync("echo", new JsonObject { ["text"] = JsonValue.Create(new RawText(json)) })).WaitAsync(TestTime.Limit);
+        Assert.IsFalse(stream.HasCommand);
+        Assert.IsTrue(client.IsConnected);
+
+        foreach (var good in (string[])["\"\u00E9 \U0001F600\"", """
+            "\ud83d\ude00 \u0000 \\ud800"
+            """])
+        {
+            var call = client.ExecuteAsync("echo", new JsonObject { ["text"] = JsonValue.Create(new RawText(good)) });
+            stream.Answer(await stream.ReadCommandAsync("echo"));
+            await call.WaitAsync(TestTime.Limit);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("\u00FF")]
+    [DataRow("""
+        \ud800
+        """)]
+    public async Task Answer_with_a_text_that_nobody_can_read_ends_the_connection(string text)
+    {
+        using var stream = new FakeQemuStream();
+        await using var client = await QmpClient.ConnectAsync(stream);
+        var call = client.ExecuteAsync("query-name");
+        // In Latin-1, the first text is a byte that UTF-8 does not have.
+        stream.Send(Encoding.Latin1.GetBytes($$"""{"return": {"name": "{{text}}"}, "id": "{{await stream.ReadCommandAsync("query-name")}}"}""" + "\n"));
+        await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => call).WaitAsync(TestTime.Limit);
+        Assert.IsFalse(client.IsConnected);
+        await stream.Disposed.WaitAsync(TestTime.Limit);
+    }
+
+    [TestMethod]
+    [DataRow("null")]
+    [DataRow("0")]
+    [DataRow("{}")]
+    [DataRow("""{"class": "GenericError"}""")]
+    [DataRow("""{"class": 1, "desc": "It is wrong"}""")]
+    public async Task Error_that_nobody_can_read_ends_the_connection(string error)
+    {
+        using var stream = new FakeQemuStream();
+        await using var client = await QmpClient.ConnectAsync(stream);
+        var call = client.ExecuteAsync("query-name");
+        stream.Send($$"""{"error": {{error}}, "id": "{{await stream.ReadCommandAsync("query-name")}}"}""");
+        await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => call).WaitAsync(TestTime.Limit);
+        Assert.IsFalse(client.IsConnected);
+    }
+
+    [TestMethod]
+    [DataRow("{}")]
+    [DataRow("""[{"name": 1}]""")]
+    public async Task Commands_that_nobody_can_read_end_the_connection(string commands)
+    {
+        using var stream = new FakeQemuStream();
+        await using var client = await QmpClient.ConnectAsync(stream);
+        var call = client.QueryCommandsAsync();
+        stream.Answer(await stream.ReadCommandAsync("query-commands"), commands);
+        await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => call).WaitAsync(TestTime.Limit);
+        Assert.IsFalse(client.IsConnected);
     }
 
     [TestMethod]
@@ -298,5 +382,15 @@ public sealed class ConnectionTests
     {
         using var time = new CancellationTokenSource(TestTime.Limit);
         while (!condition()) await Task.Delay(1, time.Token);
+    }
+
+    /// <summary>JSON that a converter writes as it is.</summary>
+    [JsonConverter(typeof(RawTextConverter))]
+    private sealed record RawText(string Json);
+
+    private sealed class RawTextConverter : JsonConverter<RawText>
+    {
+        public override RawText Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer, RawText value, JsonSerializerOptions options) => writer.WriteRawValue(value.Json);
     }
 }
