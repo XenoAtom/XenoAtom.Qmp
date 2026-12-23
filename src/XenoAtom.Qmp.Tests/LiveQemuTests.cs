@@ -2,6 +2,7 @@
 // Licensed under the BSD-Clause 2 license.
 // See license.txt file in the project root for full license information.
 
+using System.IO.Pipes;
 using System.Text.Json.Nodes;
 
 namespace XenoAtom.Qmp.Tests;
@@ -36,6 +37,21 @@ public sealed class LiveQemuTests
         var (qemu, path) = LiveQemu.ListenUnix();
         await using var _ = qemu;
         await using var client = await qemu.ConnectWhenReadyAsync(() => QmpClient.ConnectUnixAsync(path));
+        Assert.IsTrue((await client.QueryStatusAsync()).Running);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Windows)]
+    public async Task Named_pipe_works_too()
+    {
+        var (qemu, name) = LiveQemu.ListenPipe();
+        await using var _ = qemu;
+        await using var client = await qemu.ConnectWhenReadyAsync(async () =>
+        {
+            var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await pipe.ConnectAsync(TestTime.Limit, CancellationToken.None);
+            return await QmpClient.ConnectAsync(pipe);
+        });
         Assert.IsTrue((await client.QueryStatusAsync()).Running);
     }
 

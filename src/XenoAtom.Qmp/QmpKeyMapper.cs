@@ -90,7 +90,7 @@ public static class QmpKeyMapper
     /// Converts US ASCII text into a sequence of QMP key press and release events with shift handling.
     /// CRLF (<c>\r\n</c>) is normalized to a single <c>ret</c> keypress.
     /// </summary>
-    /// <remarks>Each key has two events, and one with <c>shift</c> has four. A keyboard keeps only 16 of them, so send a long text in small parts.</remarks>
+    /// <remarks>Each key has two events, and one with <c>shift</c> has four. A keyboard keeps only about 16 of them, so send a long text in small parts.</remarks>
     /// <param name="text">The US ASCII text to translate.</param>
     /// <returns>The ordered array of <see cref="QmpInputEvent"/> instances.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="text"/> contains a character without a US ASCII <c>QKeyCode</c> mapping.</exception>

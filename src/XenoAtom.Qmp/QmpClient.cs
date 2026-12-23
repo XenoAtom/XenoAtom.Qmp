@@ -417,7 +417,7 @@ public sealed class QmpClient : IAsyncDisposable
     /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
     /// <returns>A task that ends when QEMU has given the events to the devices. The guest reads them later.</returns>
     /// <remarks>
-    /// <para>A keyboard has place for only a few events: 16 for PS/2 and USB. QEMU drops the others without an error. Send a long text in small parts, with a pause between them.</para>
+    /// <para>A PS/2 or USB keyboard keeps only about 16 events until the guest has read them, and QEMU drops the others without an error. Send a long text in small parts, with a pause between them.</para>
     /// <para>A key or a button that is pressed stays pressed until an event releases it.</para>
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="events"/> is empty or has a <see langword="null"/>, there is a <paramref name="head"/> without a <paramref name="device"/>, or a text has a character that QEMU cannot read.</exception>

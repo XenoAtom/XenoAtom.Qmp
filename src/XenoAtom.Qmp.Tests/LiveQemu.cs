@@ -86,6 +86,14 @@ internal sealed class LiveQemu : IAsyncDisposable
         return (Start(folder, $"socket,id=qmp0,path={path},server=on,wait=off"), path);
     }
 
+    /// <summary>Starts QEMU, which listens at a named pipe of Windows.</summary>
+    public static (LiveQemu Qemu, string Name) ListenPipe()
+    {
+        var folder = CreateFolder();
+        var name = Path.GetFileName(folder);
+        return (Start(folder, $"pipe,id=qmp0,path={name}"), name);
+    }
+
     /// <summary>Connects as soon as QEMU listens.</summary>
     public async Task<QmpClient> ConnectWhenReadyAsync(Func<Task<QmpClient>> connect)
     {
