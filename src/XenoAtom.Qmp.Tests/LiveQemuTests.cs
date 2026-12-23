@@ -72,11 +72,12 @@ public sealed class LiveQemuTests
         var events = new List<QmpEvent>();
         await foreach (var item in client.ReadEventsAsync())
         {
+            // The firmware answers a reset with one of its own, when it had the time to begin before.
+            if (item.Name == "RESET" && item.Data!.Value.GetProperty("guest").GetBoolean()) continue;
             if (item.Name is "STOP" or "RESUME" or "RESET" or "POWERDOWN" or "SHUTDOWN") events.Add(item);
         }
         Assert.AreSequenceEqual(["STOP", "RESUME", "RESET", "POWERDOWN", "SHUTDOWN"], events.Select(static item => item.Name));
         foreach (var item in events) Assert.IsLessThan(TestTime.Limit, (item.Timestamp!.Value - start).Duration());
-        Assert.IsFalse(events[2].Data!.Value.GetProperty("guest").GetBoolean());
         Assert.AreEqual(0, client.DroppedEventCount);
         Assert.IsFalse(client.IsConnected);
         Assert.AreEqual((0, ""), await qemu.WaitForExitAsync());
