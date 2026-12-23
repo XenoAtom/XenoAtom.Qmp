@@ -66,4 +66,4 @@ After a `TimeoutException` or a `QmpConnectionException`, nobody knows whether Q
 `ErrorClass` is `CommandNotFound` when this QEMU does not have the command, and `GenericError` for nearly everything else. `ErrorDescription` is for people, and changes from version to version.
 
 > [!NOTE]
-> QEMU cannot read the noncharacters of Unicode, such as U+FFFF, and does not say which command had one. A text with such a character is an `ArgumentException`.
+> QEMU cannot read the noncharacters of Unicode, such as U+FFFF, and does not say which command had one. So the client refuses such a text with an `ArgumentException`, and the connection goes on.

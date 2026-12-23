@@ -93,7 +93,7 @@ public static class QmpKeyMapper
     /// <remarks>Each key has two events, and one with <c>shift</c> has four. A keyboard keeps only about 16 of them, so send a long text in small parts.</remarks>
     /// <param name="text">The US ASCII text to translate.</param>
     /// <returns>The ordered array of <see cref="QmpInputEvent"/> instances.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="text"/> contains a character without a US ASCII <c>QKeyCode</c> mapping.</exception>
+    /// <exception cref="ArgumentException"><paramref name="text"/> contains a character without a US ASCII <c>QKeyCode</c> mapping.</exception>
     public static QmpInputEvent[] FromAsciiText(ReadOnlySpan<char> text)
     {
         if (text.IsEmpty)
@@ -139,7 +139,7 @@ public static class QmpKeyMapper
     /// </summary>
     /// <param name="key">The key name or alias.</param>
     /// <returns>The canonical lowercase QEMU <c>QKeyCode</c> name.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="key"/> is null, whitespace, or contains invalid characters.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is null, whitespace, or contains invalid characters.</exception>
     public static string NormalizeKeyName(string key)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
@@ -187,7 +187,7 @@ public static class QmpKeyMapper
     /// </summary>
     /// <param name="keys">The key names or aliases to press together.</param>
     /// <returns>The ordered array of <see cref="QmpInputEvent"/> instances.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="keys"/> is empty or contains an invalid key name. Whether a valid name is a key is known only to QEMU.</exception>
+    /// <exception cref="ArgumentException"><paramref name="keys"/> is empty or contains an invalid key name. Whether a valid name is a key is known only to QEMU.</exception>
     public static QmpInputEvent[] CreateKeyCombo(params ReadOnlySpan<string> keys)
     {
         if (keys.IsEmpty)

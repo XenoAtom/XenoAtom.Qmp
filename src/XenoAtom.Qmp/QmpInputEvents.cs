@@ -121,7 +121,7 @@ public readonly record struct QmpKeyValue
     /// </summary>
     /// <param name="qcode">The QEMU <c>QKeyCode</c> string (non-empty).</param>
     /// <returns>A <see cref="QmpKeyValue"/> representing the key.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="qcode"/> is null, empty, or whitespace.</exception>
+    /// <exception cref="ArgumentException"><paramref name="qcode"/> is null, empty, or whitespace.</exception>
     public static QmpKeyValue FromQCode(string qcode)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(qcode);
@@ -176,7 +176,7 @@ public sealed class QmpKeyEvent : QmpInputEvent
     /// </summary>
     /// <param name="key">The key identifier.</param>
     /// <param name="down"><see langword="true"/> for key press; <see langword="false"/> for key release.</param>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="key"/> is an uninitialized <see cref="QmpKeyValueKind.QCode"/> without a code.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is an uninitialized <see cref="QmpKeyValueKind.QCode"/> without a code.</exception>
     public QmpKeyEvent(QmpKeyValue key, bool down)
     {
         if (key.Kind == QmpKeyValueKind.QCode && string.IsNullOrWhiteSpace(key.QCode))
@@ -242,7 +242,7 @@ public sealed class QmpButtonEvent : QmpInputEvent
     /// </summary>
     /// <param name="button">The pointer button.</param>
     /// <param name="down"><see langword="true"/> for press; <see langword="false"/> for release.</param>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown for an undefined button.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The button is undefined.</exception>
     public QmpButtonEvent(QmpInputButton button, bool down)
     {
         if (button is < QmpInputButton.Left or > QmpInputButton.WheelRight)
@@ -291,7 +291,7 @@ public sealed class QmpRelEvent : QmpInputEvent
     /// </summary>
     /// <param name="axis">The motion axis.</param>
     /// <param name="value">The relative delta along the axis.</param>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown for an undefined axis.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The axis is undefined.</exception>
     public QmpRelEvent(QmpInputAxis axis, int value)
     {
         if (axis is not (QmpInputAxis.X or QmpInputAxis.Y))
@@ -340,7 +340,7 @@ public sealed class QmpAbsEvent : QmpInputEvent
     /// </summary>
     /// <param name="axis">The pointer axis.</param>
     /// <param name="value">The absolute coordinate in <c>[0, 32767]</c>.</param>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown for an undefined axis or a value outside <c>[0, 32767]</c>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The axis is undefined, or the value is outside of <c>[0, 32767]</c>.</exception>
     public QmpAbsEvent(QmpInputAxis axis, int value)
     {
         if (axis is not (QmpInputAxis.X or QmpInputAxis.Y))
@@ -370,7 +370,7 @@ public sealed class QmpAbsEvent : QmpInputEvent
     /// <param name="pixel">The 0-based pixel coordinate (clamped to <c>[0, displayDimension - 1]</c>).</param>
     /// <param name="displayDimension">The display width or height in pixels (must be greater than 0).</param>
     /// <returns>The scaled QMP absolute coordinate in <c>[0, 32767]</c>.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="displayDimension"/> is less than or equal to 0.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="displayDimension"/> is less than or equal to 0.</exception>
     public static int ScalePixelToAbs(int pixel, int displayDimension)
     {
         if (displayDimension <= 0)
@@ -390,7 +390,7 @@ public sealed class QmpAbsEvent : QmpInputEvent
     /// <param name="displayWidth">The display width in pixels.</param>
     /// <param name="displayHeight">The display height in pixels.</param>
     /// <returns>A tuple containing the scaled X and Y absolute events.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="displayWidth"/> or <paramref name="displayHeight"/> is less than or equal to 0.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="displayWidth"/> or <paramref name="displayHeight"/> is less than or equal to 0.</exception>
     public static (QmpAbsEvent X, QmpAbsEvent Y) FromPixelCoordinates(int x, int y, int displayWidth, int displayHeight)
     {
         var absX = new QmpAbsEvent(QmpInputAxis.X, ScalePixelToAbs(x, displayWidth));

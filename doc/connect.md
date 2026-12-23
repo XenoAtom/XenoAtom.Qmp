@@ -9,7 +9,7 @@ QEMU needs a monitor that speaks QMP. The option `-qmp` adds one, and QEMU eithe
 | `-qmp pipe:my-vm`, on Windows | [A named pipe](#a-named-pipe-of-windows) |
 | `-qmp tcp:127.0.0.1:4444` | [QEMU connects to your program](#a-program-that-starts-qemu) |
 
-`wait=off` lets the virtual machine start without a client. With `wait=on`, QEMU does nothing until one is there.
+`wait=off` lets the virtual machine start without a client. With `wait=on`, QEMU does nothing until one is there. Use `-qmp` and not `-qmp-pretty`: the client reads one message per line, and the other one spreads them over several lines.
 
 The client is ready when the call returns. `client.Greeting` has the version of QEMU.
 
@@ -47,7 +47,7 @@ await pipe.ConnectAsync();
 await using var client = await QmpClient.ConnectAsync(pipe);
 ```
 
-Any other `Stream` works in the same way, when it can read and write at the same time. The client closes it, except with `leaveOpen: true`.
+Any other `Stream` works in the same way, when it can read and write at the same time, and when a cancellation stops both. Otherwise `ConnectAsync` can wait longer than its time limit, and so can `DisposeAsync` with `leaveOpen: true`. The client closes the stream, except with `leaveOpen: true`.
 
 ## Options
 

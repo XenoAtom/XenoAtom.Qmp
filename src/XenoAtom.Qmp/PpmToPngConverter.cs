@@ -21,7 +21,7 @@ public static class PpmToPngConverter
     /// </summary>
     /// <param name="ppmData">The raw PPM P6 bytes.</param>
     /// <returns>The encoded PNG bytes.</returns>
-    /// <exception cref="InvalidDataException">Thrown when <paramref name="ppmData"/> is not a valid or supported P6 PPM image.</exception>
+    /// <exception cref="InvalidDataException"><paramref name="ppmData"/> is not a valid or supported P6 PPM image.</exception>
     public static byte[] Convert(ReadOnlySpan<byte> ppmData)
     {
         ParsePpmHeader(ppmData, out int width, out int height, out int maxVal, out int pixelDataOffset);
