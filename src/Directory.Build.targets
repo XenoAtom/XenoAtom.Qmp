@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    Runtime async for the target that supports it. It is here and not in Directory.Build.props, because the target framework is not known there.
+    Compile without it with -p:QmpRuntimeAsync=false.
+  -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0' and '$(QmpRuntimeAsync)' != 'false'">
+    <Features>$(Features);runtime-async=on</Features>
+    <!-- The incremental build compares the constants, but not the features. Without it, a build with the other value would do nothing. -->
+    <DefineConstants>$(DefineConstants);RUNTIME_ASYNC</DefineConstants>
+  </PropertyGroup>
+</Project>

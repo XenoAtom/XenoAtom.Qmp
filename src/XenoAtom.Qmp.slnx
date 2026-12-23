@@ -1,0 +1,18 @@
+<Solution>
+  <Folder Name="/general/">
+    <File Path="../.editorconfig" />
+    <File Path="../.gitattributes" />
+    <File Path="../.gitignore" />
+    <File Path="../AGENTS.md" />
+    <File Path="../license.txt" />
+    <File Path="../readme.md" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="Directory.Packages.props" />
+    <File Path="dotnet-releaser.toml" />
+    <File Path="global.json" />
+  </Folder>
+  <Project Path="XenoAtom.Qmp.AotSmoke/XenoAtom.Qmp.AotSmoke.csproj" />
+  <Project Path="XenoAtom.Qmp.Tests/XenoAtom.Qmp.Tests.csproj" />
+  <Project Path="XenoAtom.Qmp/XenoAtom.Qmp.csproj" />
+</Solution>

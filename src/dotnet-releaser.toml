@@ -1,0 +1,12 @@
+# configuration file for dotnet-releaser
+# Disable default packs - It will only publish NuGet and the Changelog
+[msbuild]
+project = "XenoAtom.Qmp.slnx"
+[github]
+user = "XenoAtom"
+repo = "XenoAtom.Qmp"
+[changelog]
+owners = ["xoofx"] # To avoid to be mentioned in the changelog
+[nuget]
+user = "xoofx"
+trusted_publishing = true
