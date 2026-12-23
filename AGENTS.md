@@ -9,6 +9,9 @@ Paths/commands below are relative to this directory.
 - Library: `src/XenoAtom.Qmp/`
 - Tests: `src/XenoAtom.Qmp.Tests/` (MSTest). `MockQmpServer` is a QEMU that says what the test wants. `LiveQemuTests` use a real one.
 - NativeAOT: `src/XenoAtom.Qmp.AotSmoke/` uses the whole library, published with NativeAOT in the CI
+- Sample: `samples/HelloQmp/` controls a real QEMU, also in the CI with NativeAOT
+- Package check: `dotnet run eng/PackageTest.cs` packs the library and uses it in a project outside of this folder
+- Logo: `img/`. The SVG says how to export the PNG.
 - Docs to keep in sync with behavior: `readme.md` and the docs under `doc/`
 
 ## Build & Test
