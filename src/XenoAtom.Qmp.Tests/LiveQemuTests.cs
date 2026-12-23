@@ -2,210 +2,157 @@
 // Licensed under the BSD-Clause 2 license.
 // See license.txt file in the project root for full license information.
 
-using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
-using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace XenoAtom.Qmp.Tests;
 
+/// <summary>What this library and its documents say about QEMU, checked with a real one.</summary>
 [TestClass]
 public sealed class LiveQemuTests
 {
     [TestMethod]
-    public async Task LiveQemu_ConnectQueryStatusCommandsSchemaAndQuit()
+    public async Task Tcp_port_serves_one_client_at_a_time()
     {
-        string? qemuBinary = FindQemuBinary();
-        if (qemuBinary is null)
+        var (qemu, port) = await LiveQemu.ListenTcpAsync();
+        await using var _ = qemu;
+        await using (var client = await QmpClient.ConnectTcpAsync("127.0.0.1", port))
         {
-            Assert.Inconclusive("qemu-system-x86_64 not found on this machine; skipping live QEMU smoke test.");
-            return;
-        }
-
-        int qmpPort = AllocateLoopbackPort();
-        var psi = new ProcessStartInfo
-        {
-            FileName = qemuBinary,
-            UseShellExecute = false,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-        };
-
-        psi.ArgumentList.Add("-M");
-        psi.ArgumentList.Add("none");
-        psi.ArgumentList.Add("-display");
-        psi.ArgumentList.Add("none");
-        psi.ArgumentList.Add("-nodefaults");
-        psi.ArgumentList.Add("-no-user-config");
-        psi.ArgumentList.Add("-chardev");
-        psi.ArgumentList.Add($"socket,id=qmp0,host=127.0.0.1,port={qmpPort},server=on,wait=off");
-        if (SupportsMonitorQmpObject(qemuBinary))
-        {
-            psi.ArgumentList.Add("-object");
-            psi.ArgumentList.Add("monitor-qmp,id=qmp-mon0,chardev=qmp0");
-        }
-        else
-        {
-            psi.ArgumentList.Add("-mon");
-            psi.ArgumentList.Add("chardev=qmp0,mode=control");
-        }
-
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU process.");
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        try
-        {
-            await using QmpClient client = await ConnectWithRetryAsync(qmpPort, process, TimeSpan.FromSeconds(15));
-
-            Assert.IsTrue(client.IsConnected);
             Assert.IsGreaterThan(0, client.Greeting.Version.Major);
-
-            QmpVmStatus status = await client.QueryStatusAsync();
-            Assert.IsFalse(string.IsNullOrWhiteSpace(status.Status));
-
-            IReadOnlyList<QmpCommandInfo> commands = await client.QueryCommandsAsync();
-            var commandNames = commands.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
-            Assert.IsTrue(commandNames.Contains("query-status"), "Expected 'query-status' in QMP commands.");
-            Assert.IsTrue(commandNames.Contains("quit"), "Expected 'quit' in QMP commands.");
-            Assert.IsTrue(commandNames.Contains("screendump"), "Expected 'screendump' in QMP commands.");
-            Assert.IsTrue(commandNames.Contains("input-send-event"), "Expected 'input-send-event' in QMP commands.");
-
-            JsonElement schema = await client.QueryQmpSchemaAsync();
-            Assert.AreEqual(JsonValueKind.Array, schema.ValueKind);
-            Assert.IsGreaterThan(0, schema.GetArrayLength());
-            // QEMU may anonymize QAPI type names in the introspection schema.
-            JsonElement keyCodeSchema = schema.EnumerateArray().Single(type =>
-                type.GetProperty("meta-type").GetString() == "enum" &&
-                type.GetProperty("members").EnumerateArray().Any(member => member.GetProperty("name").GetString() == "grave_accent"));
-            var supportedKeys = keyCodeSchema.GetProperty("members").EnumerateArray()
-                .Select(member => member.GetProperty("name").GetString()).ToHashSet(StringComparer.Ordinal);
-            for (char c = ' '; c <= '~'; c++)
-            {
-                Assert.IsTrue(QmpKeyMapper.TryMapAsciiChar(c, out string qcode, out _));
-                Assert.IsTrue(supportedKeys.Contains(qcode), $"Unsupported QKeyCode mapping for '{c}': {qcode}");
-            }
-
-            await client.QuitAsync();
-
-            using var exitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await process.WaitForExitAsync(exitCts.Token);
-            Assert.AreEqual(0, process.ExitCode);
-            string stderr = await stderrTask;
-            Assert.IsFalse(stderr.Contains("'-mon' is deprecated", StringComparison.OrdinalIgnoreCase),
-                $"Unexpected QEMU -mon deprecation warning on stderr: {stderr}");
+            Assert.AreEqual("running", (await client.QueryStatusAsync()).Status);
+            var error = await Assert.ThrowsExactlyAsync<TimeoutException>(() => QmpClient.ConnectTcpAsync("127.0.0.1", port, new QmpClientOptions { ConnectTimeout = TimeSpan.FromMilliseconds(500) }));
+            Assert.Contains("one client at a time", error.Message);
+            Assert.IsTrue((await client.QueryStatusAsync()).Running);
         }
-        finally
-        {
-            if (!process.HasExited)
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                }
-            }
-        }
+
+        // The place is free as soon as the client is disposed.
+        await using var next = await QmpClient.ConnectTcpAsync("localhost", port);
+        await next.QuitAsync();
+        Assert.AreEqual((0, ""), await qemu.WaitForExitAsync());
     }
 
-    private static bool SupportsMonitorQmpObject(string qemuBinary)
+    [TestMethod]
+    public async Task Unix_socket_works_too()
     {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = qemuBinary,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            psi.ArgumentList.Add("-object");
-            psi.ArgumentList.Add("help");
-            using var proc = Process.Start(psi);
-            if (proc is null) return false;
-            var outTask = proc.StandardOutput.ReadToEndAsync();
-            var errTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(5000))
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                return false;
-            }
-            string combined = outTask.GetAwaiter().GetResult() + "\n" + errTask.GetAwaiter().GetResult();
-            return combined.Split('\n').Any(line => string.Equals(line.Trim(), "monitor-qmp", StringComparison.Ordinal));
-        }
-        catch
-        {
-            return false;
-        }
+        var (qemu, path) = LiveQemu.ListenUnix();
+        await using var _ = qemu;
+        await using var client = await qemu.ConnectWhenReadyAsync(() => QmpClient.ConnectUnixAsync(path));
+        Assert.IsTrue((await client.QueryStatusAsync()).Running);
     }
 
-    private static async Task<QmpClient> ConnectWithRetryAsync(int port, Process process, TimeSpan timeout)
+    [TestMethod]
+    public async Task Events_tell_what_happens_to_the_machine()
     {
-        DateTime deadline = DateTime.UtcNow + timeout;
-        Exception? lastError = null;
-        while (DateTime.UtcNow < deadline)
+        var (qemu, client) = await LiveQemu.ConnectAsync();
+        await using var _ = qemu;
+        await using var __ = client;
+        var start = DateTimeOffset.UtcNow;
+        await client.StopAsync();
+        Assert.AreEqual(new QmpVmStatus(false, "paused"), await client.QueryStatusAsync());
+        await client.ContAsync();
+        await client.SystemResetAsync();
+        await client.SystemPowerdownAsync();
+        await client.QuitAsync();
+
+        var events = new List<QmpEvent>();
+        await foreach (var item in client.ReadEventsAsync())
         {
-            if (process.HasExited)
-            {
-                string stderr = await process.StandardError.ReadToEndAsync();
-                Assert.Fail($"QEMU exited prematurely with code {process.ExitCode}: {stderr}");
-            }
-
-            try
-            {
-                return await QmpClient.ConnectTcpAsync("127.0.0.1", port);
-            }
-            catch (SocketException ex)
-            {
-                lastError = ex;
-                await Task.Delay(50);
-            }
-            catch (IOException ex)
-            {
-                lastError = ex;
-                await Task.Delay(50);
-            }
+            if (item.Name is "STOP" or "RESUME" or "RESET" or "POWERDOWN" or "SHUTDOWN") events.Add(item);
         }
-
-        throw new TimeoutException($"Timed out connecting to live QEMU QMP port {port}.", lastError);
+        Assert.AreSequenceEqual(["STOP", "RESUME", "RESET", "POWERDOWN", "SHUTDOWN"], events.Select(static item => item.Name));
+        foreach (var item in events) Assert.IsLessThan(TestTime.Limit, (item.Timestamp!.Value - start).Duration());
+        Assert.IsFalse(events[2].Data!.Value.GetProperty("guest").GetBoolean());
+        Assert.AreEqual(0, client.DroppedEventCount);
+        Assert.IsFalse(client.IsConnected);
+        Assert.AreEqual((0, ""), await qemu.WaitForExitAsync());
     }
 
-    private static string? FindQemuBinary()
+    [TestMethod]
+    public async Task Qemu_that_is_killed_ends_all_that_waits()
     {
-        string exeName = OperatingSystem.IsWindows() ? "qemu-system-x86_64.exe" : "qemu-system-x86_64";
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrEmpty(pathEnv))
+        var (qemu, client) = await LiveQemu.ConnectAsync();
+        await using var _ = qemu;
+        await using var __ = client;
+        var reading = Task.Run(async () =>
         {
-            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                string candidate = Path.Combine(dir, exeName);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-        }
-
-        if (OperatingSystem.IsWindows())
-        {
-            const string defaultPath = @"C:\Program Files\qemu\qemu-system-x86_64.exe";
-            if (File.Exists(defaultPath))
-            {
-                return defaultPath;
-            }
-        }
-
-        return null;
+            await foreach (var ___ in client.ReadEventsAsync()) { }
+        });
+        qemu.Kill();
+        await reading.WaitAsync(TestTime.Limit);
+        await Assert.ThrowsExactlyAsync<QmpConnectionException>(() => client.QueryStatusAsync());
     }
 
-    private static int AllocateLoopbackPort()
+    [TestMethod]
+    public async Task Picture_of_the_screen_is_the_same_in_both_formats()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        var (qemu, client) = await LiveQemu.ConnectAsync();
+        await using var _ = qemu;
+        await using var __ = client;
+        await client.StopAsync(); // The picture does not change any more
+        string ppm = Path.Combine(qemu.Folder, "screen.ppm"), png = Path.Combine(qemu.Folder, "screen.png");
+        await client.ScreendumpAsync(ppm);
+        await client.ScreendumpAsync(png, QmpImageFormat.Png);
+        var converted = PpmToPngConverter.Convert(await File.ReadAllBytesAsync(ppm));
+        Assert.IsTrue(PpmToPngConverter.TryReadPngDimensions(converted, out var width, out var height));
+        Assert.IsTrue(PpmToPngConverter.TryReadPngDimensions(await File.ReadAllBytesAsync(png), out var pngWidth, out var pngHeight));
+        Assert.AreEqual((pngWidth, pngHeight), (width, height));
+        Assert.IsGreaterThan(100, width);
+
+        await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.ScreendumpAsync(ppm, device: "nothing", head: 0));
+        // A path that is not complete begins at the folder of QEMU.
+        await client.ScreendumpAsync("other.ppm");
+        Assert.IsTrue(File.Exists(Path.Combine(qemu.Folder, "other.ppm")));
+    }
+
+    [TestMethod]
+    public async Task Input_is_accepted_and_all_keys_are_known()
+    {
+        var (qemu, client) = await LiveQemu.ConnectAsync();
+        await using var _ = qemu;
+        await using var __ = client;
+        var (x, y) = QmpAbsEvent.FromPixelCoordinates(10, 20, 640, 480);
+        await client.SendInputEventsAsync([x, y]);
+        foreach (var button in Enum.GetValues<QmpInputButton>()) await client.SendInputEventsAsync([new QmpButtonEvent(button, down: true), new QmpButtonEvent(button, down: false)]);
+        await client.SendInputEventsAsync(QmpKeyMapper.CreateKeyCombo("ctrl", "alt", "delete"));
+        await client.SendInputEventsAsync([QmpKeyEvent.FromNumber(30, down: true), QmpKeyEvent.FromNumber(30, down: false)]);
+
+        // QEMU refuses all events of a call when it does not know one of them.
+        for (var c = ' '; c <= '~'; c++) await client.SendInputEventsAsync(QmpKeyMapper.FromAsciiText([c]));
+        string[] names =
+        [
+            "enter", "return", "escape", "space", "spacebar", "bksp", "del", "ins", "pageup", "page_up", "pagedown", "page_down", "control", "lctrl", "ctrl_l", "left_ctrl", "rctrl", "right_ctrl",
+            "lalt", "alt_l", "left_alt", "ralt", "right_alt", "lshift", "shift_l", "left_shift", "rshift", "right_shift", "super", "meta", "win", "cmd", "super_l", "super_r", "meta_r",
+            "capslock", "numlock", "scrolllock", "printscreen", "prtsc", "f12", "home", "kp_enter",
+        ];
+        foreach (var name in names) await client.SendInputEventsAsync(QmpKeyMapper.CreateKeyCombo(name));
+        await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.SendInputEventsAsync(QmpKeyMapper.CreateKeyCombo("nothing")));
+
+        await client.StopAsync();
+        await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.SendInputEventsAsync(QmpKeyMapper.CreateKeyCombo("a")));
+    }
+
+    [TestMethod]
+    public async Task Commands_and_their_errors_come_from_QEMU()
+    {
+        var (qemu, client) = await LiveQemu.ConnectAsync();
+        await using var _ = qemu;
+        await using var __ = client;
+        Assert.Contains("screendump", await client.QueryCommandsAsync());
+        Assert.IsGreaterThan(100, (await client.QueryQmpSchemaAsync()).GetArrayLength());
+
+        var error = await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.ExecuteAsync("no-such-command"));
+        Assert.AreEqual(("CommandNotFound", "no-such-command"), (error.ErrorClass, error.CommandName));
+        error = await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.ExecuteAsync("set_link", new JsonObject { ["name"] = "net0", ["up"] = false }));
+        Assert.AreEqual("DeviceNotFound", error.ErrorClass);
+        var registers = await client.ExecuteAsync("human-monitor-command", new JsonObject { ["command-line"] = "info registers" }, TimeSpan.FromMinutes(1));
+        Assert.Contains("CPL=", registers.GetString()!);
+
+        // Text that is not ASCII arrives as it is.
+        error = await Assert.ThrowsExactlyAsync<QmpCommandException>(() => client.ExecuteAsync("é\0🙂"));
+        Assert.Contains("é\0🙂", error.ErrorDescription);
+
+        // Each call gets its own answer.
+        var results = await Task.WhenAll(Enumerable.Range(0, 100).Select(i => client.ExecuteAsync("human-monitor-command", new JsonObject { ["command-line"] = $"print/d {i}" })));
+        for (var i = 0; i < results.Length; i++) Assert.AreEqual(i.ToString(), results[i].GetString()!.Trim());
+        Assert.IsTrue(client.IsConnected);
     }
 }

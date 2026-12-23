@@ -15,12 +15,10 @@ Task server = ServeAsync(listener, cts.Token);
 await using (var client = await QmpClient.ConnectAsync(listener.LocalEndpoint, cancellationToken: cts.Token))
 {
     if (JsonSerializer.IsReflectionEnabledByDefault) throw new InvalidOperationException("Reflection must be disabled.");
-    if (string.IsNullOrEmpty(JsonSerializer.Serialize(client.Greeting, QmpJsonContext.Default.QmpGreeting)))
-        throw new InvalidOperationException("Greeting serialization failed.");
     QmpVmStatus status = await client.QueryStatusAsync(cts.Token);
     if (!status.Running || status.Status != "running") throw new InvalidOperationException("Invalid status.");
     var commands = await client.QueryCommandsAsync(cts.Token);
-    if (commands.Count != 1 || commands[0].Name != "query-status") throw new InvalidOperationException("Invalid commands.");
+    if (commands.Count != 1 || commands[0] != "query-status") throw new InvalidOperationException("Invalid commands.");
     await client.SendInputEventsAsync(QmpKeyMapper.FromAsciiText("A!"), cancellationToken: cts.Token);
     byte[] png = PpmToPngConverter.Convert("P6 1 1 255\nabc"u8);
     if (!PpmToPngConverter.TryReadPngDimensions(png, out int width, out int height) || width != 1 || height != 1)

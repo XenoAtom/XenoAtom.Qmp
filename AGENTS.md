@@ -23,7 +23,7 @@ dotnet test -c Release -p:QmpRuntimeAsync=false
 
 All tests must pass and docs must be updated before submitting.
 
-The tests with a real QEMU are inconclusive when there is no `qemu-system-x86_64`, in the `PATH` or in its usual folder on Windows.
+The tests with a real QEMU are inconclusive when there is no `qemu-system-x86_64`, in the `PATH` or in its usual folder on Windows. With `QMP_LIVE_TESTS=1` they fail instead.
 
 ## Contribution Rules (Do/Don't)
 
@@ -31,6 +31,13 @@ The tests with a real QEMU are inconclusive when there is no `qemu-system-x86_64
 - Follow existing patterns and naming; prefer clarity over cleverness.
 - New/changed behavior requires tests; bug fix = regression test first, then fix.
 - All public APIs require XML docs (avoid CS1591) and should document thrown exceptions.
+
+## What QEMU sends has limits
+
+- One call never disturbs another one: a call that is cancelled, or that QEMU refuses, leaves the connection as it is.
+- Nothing that arrives takes memory without a limit, also when nobody reads the events.
+- Data that is not QMP ends the connection with a `QmpProtocolException`. No other exception of the reader reaches the program.
+- What this library says about QEMU was seen with a real QEMU, and a live test keeps it true.
 
 ## Tests
 

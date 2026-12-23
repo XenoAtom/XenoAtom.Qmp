@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace XenoAtom.Qmp.Tests;
 
@@ -23,7 +24,7 @@ public sealed class QmpClientTests
             switch (cmd)
             {
                 case "query-status":
-                    await conn.SendReturnAsync(id, """{"running": true, "singlestep": false, "status": "running"}""", ct);
+                    await conn.SendReturnAsync(id, """{"running": true, "status": "running"}""", ct);
                     break;
                 case "query-commands":
                     await conn.SendReturnAsync(id, """[{"name": "query-status"}, {"name": "quit"}]""", ct);
@@ -49,21 +50,19 @@ public sealed class QmpClientTests
             }
         });
 
-        await using var client = await QmpClient.ConnectAsync(server.EndPoint, new QmpClientOptions { EnableOutOfBand = true });
+        await using var client = await QmpClient.ConnectAsync(server.EndPoint);
         Assert.IsTrue(server.CapabilitiesNegotiated);
         Assert.IsTrue(client.IsConnected);
         Assert.AreEqual(11, client.Greeting.Version.Major);
-        Assert.AreEqual("mock-qemu", client.Greeting.Version.Package);
+        Assert.AreEqual("mock-qemu", client.Greeting.Package);
         CollectionAssert.Contains(client.Greeting.Capabilities.ToList(), "oob");
 
         QmpVmStatus status = await client.QueryStatusAsync();
         Assert.IsTrue(status.Running);
-        Assert.IsFalse(status.Singlestep);
         Assert.AreEqual("running", status.Status);
 
-        IReadOnlyList<QmpCommandInfo> commands = await client.QueryCommandsAsync();
-        Assert.AreEqual(2, commands.Count);
-        Assert.AreEqual("query-status", commands[0].Name);
+        IReadOnlyList<string> commands = await client.QueryCommandsAsync();
+        Assert.AreSequenceEqual(["query-status", "quit"], commands);
 
         JsonElement schema = await client.QueryQmpSchemaAsync();
         Assert.AreEqual(JsonValueKind.Array, schema.ValueKind);
@@ -76,9 +75,15 @@ public sealed class QmpClientTests
         await client.ScreendumpAsync("/tmp/test.png", QmpImageFormat.Png, device: "gpu0", head: 0);
 
         using var customArgsDoc = JsonDocument.Parse("""{"hello":"world","n":42}""");
-        JsonElement echo = await client.ExecuteAsync("custom-echo", customArgsDoc.RootElement);
-        Assert.AreEqual("world", echo.GetProperty("hello").GetString());
-        Assert.AreEqual(42, echo.GetProperty("n").GetInt32());
+        foreach (JsonElement echo in new[]
+        {
+            await client.ExecuteAsync("custom-echo", customArgsDoc.RootElement),
+            await client.ExecuteAsync("custom-echo", new JsonObject { ["hello"] = "world", ["n"] = 42 }),
+        })
+        {
+            Assert.AreEqual("world", echo.GetProperty("hello").GetString());
+            Assert.AreEqual(42, echo.GetProperty("n").GetInt32());
+        }
 
         await client.QuitAsync();
     }
@@ -125,12 +130,10 @@ public sealed class QmpClientTests
             }
         });
 
-        var callbackEvents = new ConcurrentQueue<QmpEvent>();
         await using var client = await QmpClient.ConnectAsync(server.EndPoint);
-        client.EventReceived += evt => callbackEvents.Enqueue(evt);
 
         Task<JsonElement> firstTask = client.ExecuteAsync("slow-first");
-        await firstCommandSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await firstCommandSeen.Task.WaitAsync(TestTime.Limit);
         Task<JsonElement> secondTask = client.ExecuteAsync("fast-second");
 
         JsonElement secondResult = await secondTask;
@@ -141,7 +144,7 @@ public sealed class QmpClientTests
 
         // Read both interleaved events from the async event stream.
         var streamedEvents = new List<QmpEvent>();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TestTime.Limit);
         await foreach (QmpEvent evt in client.ReadEventsAsync(cts.Token))
         {
             streamedEvents.Add(evt);
@@ -151,12 +154,11 @@ public sealed class QmpClientTests
             }
         }
 
-        Assert.AreEqual("STOP", streamedEvents[0].Event);
-        Assert.IsNotNull(streamedEvents[0].Timestamp);
-        Assert.AreEqual("RESET", streamedEvents[1].Event);
+        Assert.AreEqual("STOP", streamedEvents[0].Name);
+        Assert.AreEqual(DateTimeOffset.FromUnixTimeSeconds(1700000000).AddMicroseconds(123456), streamedEvents[0].Timestamp);
+        Assert.AreEqual("RESET", streamedEvents[1].Name);
         Assert.IsTrue(streamedEvents[1].Data.HasValue);
         Assert.IsTrue(streamedEvents[1].Data!.Value.GetProperty("guest").GetBoolean());
-        Assert.AreEqual(2, callbackEvents.Count);
     }
 
     [TestMethod]
@@ -182,10 +184,10 @@ public sealed class QmpClientTests
         Assert.IsTrue(result.GetProperty("ok").GetBoolean());
 
         var events = new List<string>();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TestTime.Limit);
         await foreach (QmpEvent evt in client.ReadEventsAsync(cts.Token))
         {
-            events.Add(evt.Event);
+            events.Add(evt.Name);
             if (events.Count == 2)
             {
                 break;
@@ -208,7 +210,7 @@ public sealed class QmpClientTests
         await using var client = await QmpClient.ConnectAsync(server.EndPoint, options);
 
         var ex = await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => client.ExecuteAsync("huge"));
-        StringAssert.Contains(ex.Message, "maximum frame size");
+        StringAssert.Contains(ex.Message, "1024 bytes");
         Assert.IsFalse(client.IsConnected);
     }
 
@@ -236,7 +238,7 @@ public sealed class QmpClientTests
         await Assert.ThrowsExactlyAsync<TimeoutException>(() => client.ExecuteAsync("hang"));
 
         using var callerCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => client.ExecuteAsync("hang", cancellationToken: callerCts.Token));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => client.ExecuteAsync("hang", cancellationToken: callerCts.Token));
 
         // Client must still be connected and functional after timeouts/cancellations.
         unblock.TrySetResult();
@@ -259,12 +261,12 @@ public sealed class QmpClientTests
 
         await using var client = await QmpClient.ConnectAsync(server.EndPoint);
 
-        await Assert.ThrowsExactlyAsync<QmpProtocolException>(() => client.ExecuteAsync("drop"));
+        await Assert.ThrowsExactlyAsync<QmpConnectionException>(() => client.ExecuteAsync("drop"));
         Assert.IsFalse(client.IsConnected);
 
         // Event stream completes cleanly without hanging.
         int count = 0;
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TestTime.Limit);
         await foreach (QmpEvent _ in client.ReadEventsAsync(cts.Token))
         {
             count++;
@@ -318,7 +320,7 @@ public sealed class QmpClientTests
                 Assert.AreEqual("paused", status.Status);
             }
 
-            await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await serverTask.WaitAsync(TestTime.Limit);
         }
         finally
         {

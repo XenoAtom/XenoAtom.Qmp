@@ -5,8 +5,9 @@
 namespace XenoAtom.Qmp;
 
 /// <summary>
-/// Maps US QWERTY ASCII text and common key names into QEMU <c>QKeyCode</c> input event sequences.
+/// Creates the events that type a text or press some keys together, for <see cref="QmpClient.SendInputEventsAsync"/>.
 /// </summary>
+/// <remarks>The events are keys and not characters: a guest whose keyboard is not a US one sees other characters.</remarks>
 public static class QmpKeyMapper
 {
     /// <summary>
@@ -89,6 +90,7 @@ public static class QmpKeyMapper
     /// Converts US ASCII text into a sequence of QMP key press and release events with shift handling.
     /// CRLF (<c>\r\n</c>) is normalized to a single <c>ret</c> keypress.
     /// </summary>
+    /// <remarks>Each key has two events, and one with <c>shift</c> has four. A keyboard keeps only 16 of them, so send a long text in small parts.</remarks>
     /// <param name="text">The US ASCII text to translate.</param>
     /// <returns>The ordered array of <see cref="QmpInputEvent"/> instances.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="text"/> contains a character without a US ASCII <c>QKeyCode</c> mapping.</exception>
@@ -185,18 +187,16 @@ public static class QmpKeyMapper
     /// </summary>
     /// <param name="keys">The key names or aliases to press together.</param>
     /// <returns>The ordered array of <see cref="QmpInputEvent"/> instances.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="keys"/> is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="keys"/> is empty or contains an invalid key name.</exception>
-    public static QmpInputEvent[] CreateKeyCombo(IReadOnlyList<string> keys)
+    /// <exception cref="ArgumentException">Thrown when <paramref name="keys"/> is empty or contains an invalid key name. Whether a valid name is a key is known only to QEMU.</exception>
+    public static QmpInputEvent[] CreateKeyCombo(params ReadOnlySpan<string> keys)
     {
-        ArgumentNullException.ThrowIfNull(keys);
-        if (keys.Count == 0)
+        if (keys.IsEmpty)
         {
             throw new ArgumentException("At least one key must be specified.", nameof(keys));
         }
 
-        var normalized = new string[keys.Count];
-        for (int i = 0; i < keys.Count; i++)
+        var normalized = new string[keys.Length];
+        for (int i = 0; i < keys.Length; i++)
         {
             normalized[i] = NormalizeKeyName(keys[i]);
         }

@@ -2,6 +2,8 @@
 // Licensed under the BSD-Clause 2 license.
 // See license.txt file in the project root for full license information.
 
+using System.Text.Json;
+
 namespace XenoAtom.Qmp;
 
 /// <summary>
@@ -41,24 +43,34 @@ public enum QmpInputButton
     Right,
 
     /// <summary>
-    /// Scroll wheel up (<c>wheel-up</c>).
+    /// One step of the wheel up (<c>wheel-up</c>). It is pressed and released like a button.
     /// </summary>
     WheelUp,
 
     /// <summary>
-    /// Scroll wheel down (<c>wheel-down</c>).
+    /// One step of the wheel down (<c>wheel-down</c>).
     /// </summary>
     WheelDown,
 
     /// <summary>
-    /// Side mouse button (<c>side</c>).
+    /// Side mouse button, which many programs use for "back" (<c>side</c>).
     /// </summary>
     Side,
 
     /// <summary>
-    /// Extra mouse button (<c>extra</c>).
+    /// Extra mouse button, which many programs use for "forward" (<c>extra</c>).
     /// </summary>
     Extra,
+
+    /// <summary>
+    /// One step of the wheel to the left (<c>wheel-left</c>).
+    /// </summary>
+    WheelLeft,
+
+    /// <summary>
+    /// One step of the wheel to the right (<c>wheel-right</c>).
+    /// </summary>
+    WheelRight,
 }
 
 /// <summary>
@@ -128,13 +140,30 @@ public readonly record struct QmpKeyValue
 }
 
 /// <summary>
-/// Base class for input events transmitted via the QMP <c>input-send-event</c> command.
+/// The base of what <see cref="QmpClient.SendInputEventsAsync"/> sends: a <see cref="QmpKeyEvent"/>, <see cref="QmpButtonEvent"/>, <see cref="QmpAbsEvent"/> or <see cref="QmpRelEvent"/>.
 /// </summary>
 public abstract class QmpInputEvent
 {
-    internal QmpInputEvent()
+    private protected QmpInputEvent()
     {
     }
+
+    /// <summary>Writes the event as JSON.</summary>
+    internal void Write(Utf8JsonWriter writer)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("type"u8, Type);
+        writer.WriteStartObject("data"u8);
+        WriteData(writer);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+    }
+
+    private protected abstract ReadOnlySpan<byte> Type { get; }
+
+    private protected abstract void WriteData(Utf8JsonWriter writer);
+
+    private protected static ReadOnlySpan<byte> GetName(QmpInputAxis axis) => axis == QmpInputAxis.X ? "x"u8 : "y"u8;
 }
 
 /// <summary>
@@ -182,6 +211,25 @@ public sealed class QmpKeyEvent : QmpInputEvent
     /// <param name="number">The numeric keycode.</param>
     /// <param name="down"><see langword="true"/> for key press; <see langword="false"/> for key release.</param>
     public static QmpKeyEvent FromNumber(int number, bool down) => new(QmpKeyValue.FromNumber(number), down);
+
+    private protected override ReadOnlySpan<byte> Type => "key"u8;
+
+    private protected override void WriteData(Utf8JsonWriter writer)
+    {
+        writer.WriteBoolean("down"u8, Down);
+        writer.WriteStartObject("key"u8);
+        if (Key.Kind == QmpKeyValueKind.QCode)
+        {
+            writer.WriteString("type"u8, "qcode"u8);
+            writer.WriteString("data"u8, Key.QCode);
+        }
+        else
+        {
+            writer.WriteString("type"u8, "number"u8);
+            writer.WriteNumber("data"u8, Key.Number);
+        }
+        writer.WriteEndObject();
+    }
 }
 
 /// <summary>
@@ -197,7 +245,7 @@ public sealed class QmpButtonEvent : QmpInputEvent
     /// <exception cref="ArgumentOutOfRangeException">Thrown for an undefined button.</exception>
     public QmpButtonEvent(QmpInputButton button, bool down)
     {
-        if (button is < QmpInputButton.Left or > QmpInputButton.Extra)
+        if (button is < QmpInputButton.Left or > QmpInputButton.WheelRight)
             throw new ArgumentOutOfRangeException(nameof(button));
         Button = button;
         Down = down;
@@ -212,6 +260,25 @@ public sealed class QmpButtonEvent : QmpInputEvent
     /// Gets a value indicating whether the button is pressed (<see langword="true"/>) or released (<see langword="false"/>).
     /// </summary>
     public bool Down { get; }
+
+    private protected override ReadOnlySpan<byte> Type => "btn"u8;
+
+    private protected override void WriteData(Utf8JsonWriter writer)
+    {
+        writer.WriteBoolean("down"u8, Down);
+        writer.WriteString("button"u8, Button switch
+        {
+            QmpInputButton.Left => "left"u8,
+            QmpInputButton.Middle => "middle"u8,
+            QmpInputButton.Right => "right"u8,
+            QmpInputButton.WheelUp => "wheel-up"u8,
+            QmpInputButton.WheelDown => "wheel-down"u8,
+            QmpInputButton.WheelLeft => "wheel-left"u8,
+            QmpInputButton.WheelRight => "wheel-right"u8,
+            QmpInputButton.Side => "side"u8,
+            _ => "extra"u8,
+        });
+    }
 }
 
 /// <summary>
@@ -242,6 +309,14 @@ public sealed class QmpRelEvent : QmpInputEvent
     /// Gets the relative movement delta.
     /// </summary>
     public int Value { get; }
+
+    private protected override ReadOnlySpan<byte> Type => "rel"u8;
+
+    private protected override void WriteData(Utf8JsonWriter writer)
+    {
+        writer.WriteString("axis"u8, GetName(Axis));
+        writer.WriteNumber("value"u8, Value);
+    }
 }
 
 /// <summary>
@@ -308,7 +383,7 @@ public sealed class QmpAbsEvent : QmpInputEvent
     }
 
     /// <summary>
-    /// Creates a pair of <see cref="QmpAbsEvent"/> values from display pixel coordinates.
+    /// Creates the two events that move the pointer to a pixel of the screen. Send both together.
     /// </summary>
     /// <param name="x">The 0-based X pixel coordinate.</param>
     /// <param name="y">The 0-based Y pixel coordinate.</param>
@@ -321,5 +396,13 @@ public sealed class QmpAbsEvent : QmpInputEvent
         var absX = new QmpAbsEvent(QmpInputAxis.X, ScalePixelToAbs(x, displayWidth));
         var absY = new QmpAbsEvent(QmpInputAxis.Y, ScalePixelToAbs(y, displayHeight));
         return (absX, absY);
+    }
+
+    private protected override ReadOnlySpan<byte> Type => "abs"u8;
+
+    private protected override void WriteData(Utf8JsonWriter writer)
+    {
+        writer.WriteString("axis"u8, GetName(Axis));
+        writer.WriteNumber("value"u8, Value);
     }
 }

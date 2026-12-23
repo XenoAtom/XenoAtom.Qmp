@@ -36,6 +36,7 @@ public sealed class QmpInputEventsTests
             new QmpRelEvent(QmpInputAxis.X, -12),
             new QmpButtonEvent(QmpInputButton.Left, down: true),
             new QmpButtonEvent(QmpInputButton.WheelDown, down: true),
+            new QmpButtonEvent(QmpInputButton.WheelLeft, down: true),
         ];
 
         await client.SendInputEventsAsync(events, device: "tablet0", head: 0);
@@ -46,7 +47,7 @@ public sealed class QmpInputEventsTests
         Assert.AreEqual(0, root.GetProperty("head").GetInt32());
 
         JsonElement list = root.GetProperty("events");
-        Assert.AreEqual(7, list.GetArrayLength());
+        Assert.AreEqual(8, list.GetArrayLength());
 
         // 0: key qcode
         Assert.AreEqual("key", list[0].GetProperty("type").GetString());
@@ -73,6 +74,7 @@ public sealed class QmpInputEventsTests
         Assert.AreEqual("btn", list[5].GetProperty("type").GetString());
         Assert.AreEqual("left", list[5].GetProperty("data").GetProperty("button").GetString());
         Assert.AreEqual("wheel-down", list[6].GetProperty("data").GetProperty("button").GetString());
+        Assert.AreEqual("wheel-left", list[7].GetProperty("data").GetProperty("button").GetString());
     }
 
     [TestMethod]
@@ -115,7 +117,7 @@ public sealed class QmpInputEventsTests
         Assert.ThrowsExactly<ArgumentException>(() => QmpKeyMapper.FromAsciiText("café"));
 
         // Key combo presses in order and releases in reverse order.
-        QmpInputEvent[] combo = QmpKeyMapper.CreateKeyCombo(["Ctrl", "Alt", "Enter"]);
+        QmpInputEvent[] combo = QmpKeyMapper.CreateKeyCombo("Ctrl", "Alt", "Enter");
         Assert.AreEqual(6, combo.Length);
         Assert.AreEqual(("ctrl", true), (((QmpKeyEvent)combo[0]).Key.QCode, ((QmpKeyEvent)combo[0]).Down));
         Assert.AreEqual(("alt", true), (((QmpKeyEvent)combo[1]).Key.QCode, ((QmpKeyEvent)combo[1]).Down));
@@ -143,6 +145,15 @@ public sealed class QmpInputEventsTests
             Assert.AreEqual(pixel, (int)((long)value * size / 32768), "Linux");
             Assert.AreEqual(pixel, (int)((long)value * 65535 / 32767 * size / 65536), "Windows");
         }
+    }
+
+    [TestMethod]
+    public async Task Head_needs_a_device()
+    {
+        // QEMU ignores a head without a device, so the input would go to another screen without a word.
+        using var stream = new FakeQemuStream();
+        await using var client = await QmpClient.ConnectAsync(stream);
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await client.SendInputEventsAsync(QmpKeyMapper.FromAsciiText("a"), head: 1).WaitAsync(TestTime.Limit));
     }
 
     [TestMethod]

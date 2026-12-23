@@ -2,1000 +2,708 @@
 // Licensed under the BSD-Clause 2 license.
 // See license.txt file in the project root for full license information.
 
-using System.Buffers;
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
+using System.Text.Json.Nodes;
 
 namespace XenoAtom.Qmp;
 
 /// <summary>
-/// Asynchronous client for the QEMU Machine Protocol (QMP).
-/// Supports correlated commands, interleaved asynchronous events, bounded message framing,
-/// schema discovery, screen capture commands, and input event injection.
+/// A connection to QEMU that uses its machine protocol (QMP): it runs commands and receives events.
 /// </summary>
+/// <remarks>
+/// <para>All members can be used by several threads at the same time. Each call waits for its own answer, and one that is cancelled or fails does not disturb the others.</para>
+/// <para>A method for a command has the name of this command. <see cref="ExecuteAsync(string, JsonObject?, CancellationToken)"/> runs all others.</para>
+/// <para>QEMU serves one client at a time on each monitor. Dispose the client, so that the next one can connect.</para>
+/// </remarks>
 public sealed class QmpClient : IAsyncDisposable
 {
+    /// <summary>How long the reader goes on after a write has failed. What QEMU has said before its end is already here, so this is only for a stream that never ends.</summary>
+    private static readonly TimeSpan s_maxLastAnswers = TimeSpan.FromSeconds(1);
+
     private readonly Stream _stream;
     private readonly bool _leaveOpen;
-    private readonly QmpClientOptions _options;
-    private readonly BoundedLineReader _lineReader;
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, PendingCommand> _pendingCommands = new(StringComparer.Ordinal);
-    private readonly Channel<QmpEvent> _eventChannel;
-    private readonly CancellationTokenSource _lifetimeCts = new();
-    private readonly CancellationToken _lifetimeToken;
-    private readonly Lock _stateLock = new();
+    private readonly TimeSpan _commandTimeout;
+    private readonly BoundedLineReader _reader;
+    private readonly EventQueue _events;
+    private readonly SemaphoreSlim _writing = new(1, 1);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly CancellationToken _stopToken;
+    private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Lock _lock = new();
 
-    private Task? _readLoopTask;
-    private long _nextCommandId;
-    private volatile Exception? _disconnectException;
-    private volatile bool _isConnected;
-    private int _disposed;
+    /// <summary>The calls that wait for their answer, by the number of their command.</summary>
+    private readonly Dictionary<string, PendingCommand> _pending = new(StringComparer.Ordinal);
+    private readonly Task _reading;
+    private long _lastId;
+
+    /// <summary>Why the connection has ended, or <see langword="null"/>.</summary>
+    private volatile EndReason? _end;
+    private volatile bool _isDisposed;
+    private bool _isClosed;
 
     private QmpClient(Stream stream, bool leaveOpen, QmpClientOptions options, QmpGreeting greeting, BoundedLineReader reader)
     {
         _stream = stream;
         _leaveOpen = leaveOpen;
-        _options = options;
-        _lineReader = reader;
-        _lifetimeToken = _lifetimeCts.Token;
+        _commandTimeout = options.DefaultCommandTimeout;
+        _reader = reader;
+        _events = new EventQueue(options.EventQueueCapacity, options.MaxMessageBytes);
+        _stopToken = _stop.Token;
         Greeting = greeting;
-        _isConnected = true;
-
-        _eventChannel = Channel.CreateBounded<QmpEvent>(new BoundedChannelOptions(options.EventQueueCapacity)
-        {
-            SingleWriter = true,
-            SingleReader = false,
-            FullMode = options.EventQueueFullMode,
-        });
+        _reading = Task.Run(ReadAsync);
     }
 
     /// <summary>
-    /// Gets the QMP greeting received from QEMU when the connection was established.
+    /// Gets what QEMU has said about itself at the beginning, such as its version.
     /// </summary>
     public QmpGreeting Greeting { get; }
 
     /// <summary>
-    /// Gets a value indicating whether the underlying QMP transport is currently connected.
+    /// Gets a value indicating whether the connection still works, as far as this client knows.
     /// </summary>
-    public bool IsConnected => _isConnected && Volatile.Read(ref _disposed) == 0;
-
-    internal int PendingCommandCount => _pendingCommands.Count;
-
-    /// <summary>
-    /// Occurs synchronously on the reader loop when an asynchronous QMP event is received.
-    /// Subscribers should perform minimal non-blocking work and avoid throwing exceptions.
-    /// </summary>
-    public event Action<QmpEvent>? EventReceived;
+    /// <remarks>It never becomes <see langword="true"/> again: connect with a new client.</remarks>
+    public bool IsConnected => _end is null && !_isDisposed;
 
     /// <summary>
-    /// Connects a <see cref="QmpClient"/> over an existing transport <see cref="Stream"/>,
-    /// reads the QMP greeting, and negotiates capabilities via <c>qmp_capabilities</c>.
+    /// Gets the number of events that were dropped, because nobody has read them in time.
     /// </summary>
-    /// <param name="stream">A readable and writable QMP transport stream.</param>
-    /// <param name="options">Optional client options.</param>
-    /// <param name="leaveOpen"><see langword="true"/> to leave <paramref name="stream"/> open when this client is disposed.</param>
-    /// <param name="cancellationToken">A cancellation token for the handshake.</param>
-    /// <returns>An initialized and negotiated <see cref="QmpClient"/>.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="stream"/> is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="stream"/> is not readable and writable.</exception>
-    /// <exception cref="QmpProtocolException">Thrown when the QMP greeting or negotiation fails.</exception>
-    /// <exception cref="TimeoutException">Thrown when the handshake exceeds <see cref="QmpClientOptions.HandshakeTimeout"/>.</exception>
-    public static async Task<QmpClient> ConnectAsync(
-        Stream stream,
-        QmpClientOptions? options = null,
-        bool leaveOpen = false,
-        CancellationToken cancellationToken = default)
+    /// <seealso cref="QmpClientOptions.EventQueueCapacity"/>
+    public long DroppedEventCount => _events.DroppedCount;
+
+    /// <summary>Gets the number of calls that wait for an answer.</summary>
+    internal int PendingCommandCount
     {
-        ArgumentNullException.ThrowIfNull(stream);
-        if (!stream.CanRead || !stream.CanWrite)
+        get
         {
-            throw new ArgumentException("QMP stream must support both reading and writing.", nameof(stream));
-        }
-
-        var effectiveOptions = (options ?? new QmpClientOptions()).Clone();
-        var reader = new BoundedLineReader(stream, effectiveOptions.MaxMessageBytes);
-
-        using var handshakeCts = CreateTimeoutCts(effectiveOptions.HandshakeTimeout, cancellationToken);
-        CancellationToken handshakeToken = handshakeCts.Token;
-
-        QmpGreeting greeting;
-        try
-        {
-            greeting = await ReadGreetingAsync(reader, handshakeToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && effectiveOptions.HandshakeTimeout != Timeout.InfiniteTimeSpan)
-        {
-            if (!leaveOpen)
-            {
-                await stream.DisposeAsync().ConfigureAwait(false);
-            }
-
-            throw new TimeoutException($"Timed out waiting for QMP greeting after {effectiveOptions.HandshakeTimeout}.");
-        }
-        catch
-        {
-            if (!leaveOpen)
-            {
-                await stream.DisposeAsync().ConfigureAwait(false);
-            }
-
-            throw;
-        }
-
-        var client = new QmpClient(stream, leaveOpen, effectiveOptions, greeting, reader);
-        try
-        {
-            client.StartReadLoop();
-            await client.NegotiateCapabilitiesAsync(handshakeToken, cancellationToken).ConfigureAwait(false);
-            return client;
-        }
-        catch
-        {
-            await client.DisposeAsync().ConfigureAwait(false);
-            throw;
+            lock (_lock) return _pending.Count;
         }
     }
 
     /// <summary>
-    /// Connects a <see cref="QmpClient"/> to a TCP or Unix domain socket endpoint and negotiates QMP capabilities.
+    /// Connects to QEMU over a stream that is already open, such as a named pipe, or a connection that QEMU has opened itself.
     /// </summary>
-    /// <param name="endPoint">The target <see cref="IPEndPoint"/>, <see cref="DnsEndPoint"/>, or <see cref="UnixDomainSocketEndPoint"/>.</param>
-    /// <param name="options">Optional client options.</param>
-    /// <param name="cancellationToken">A cancellation token for connecting and handshake.</param>
-    /// <returns>An initialized and negotiated <see cref="QmpClient"/>.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="endPoint"/> is null.</exception>
-    /// <exception cref="NotSupportedException">Thrown when <paramref name="endPoint"/> is not a supported socket endpoint type.</exception>
-    public static async Task<QmpClient> ConnectAsync(
-        EndPoint endPoint,
-        QmpClientOptions? options = null,
-        CancellationToken cancellationToken = default)
+    /// <param name="stream">The stream. It must be able to read and write at the same time, and to cancel both.</param>
+    /// <param name="options">The options, or <see langword="null"/> for the default ones.</param>
+    /// <param name="leaveOpen"><see langword="true"/> to leave <paramref name="stream"/> open at the end. The client can have read more from it than it needed.</param>
+    /// <param name="cancellationToken">Stops to connect.</param>
+    /// <returns>The client, which is ready for commands.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read or written.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">QEMU has not answered within <see cref="QmpClientOptions.ConnectTimeout"/>. It does this when another client is connected.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses to begin.</exception>
+    /// <exception cref="QmpConnectionException">The connection has ended.</exception>
+    /// <exception cref="QmpProtocolException">The other side does not speak QMP.</exception>
+    public static async Task<QmpClient> ConnectAsync(Stream stream, QmpClientOptions? options = null, bool leaveOpen = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!stream.CanRead || !stream.CanWrite) throw new ArgumentException("The stream must be readable and writable.", nameof(stream));
+
+        options = options?.Clone() ?? new QmpClientOptions();
+        using var time = CreateTimeLimit(options.ConnectTimeout, cancellationToken);
+        try
+        {
+            return await StartAsync(stream, leaveOpen, options, time.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw CreateConnectTimeout(options, exception);
+        }
+    }
+
+    /// <summary>
+    /// Connects to QEMU at an address.
+    /// </summary>
+    /// <param name="endPoint">An <see cref="IPEndPoint"/>, a <see cref="DnsEndPoint"/> or a <see cref="UnixDomainSocketEndPoint"/>.</param>
+    /// <param name="options">The options, or <see langword="null"/> for the default ones.</param>
+    /// <param name="cancellationToken">Stops to connect.</param>
+    /// <returns>The client, which is ready for commands.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="endPoint"/> is <see langword="null"/>.</exception>
+    /// <exception cref="NotSupportedException"><paramref name="endPoint"/> is of another type.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">QEMU has not answered within <see cref="QmpClientOptions.ConnectTimeout"/>. It does this when another client is connected.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses to begin.</exception>
+    /// <exception cref="QmpConnectionException">Nobody listens there, or the connection has ended. A QEMU that has just started needs a moment before it listens.</exception>
+    /// <exception cref="QmpProtocolException">The other side does not speak QMP.</exception>
+    public static async Task<QmpClient> ConnectAsync(EndPoint endPoint, QmpClientOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(endPoint);
-
-        Socket socket = endPoint switch
+        options = options?.Clone() ?? new QmpClientOptions();
+        var socket = endPoint switch
         {
             UnixDomainSocketEndPoint => new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified),
             IPEndPoint ip => new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true },
             DnsEndPoint => new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true },
-            _ => throw new NotSupportedException($"Unsupported QMP endpoint type '{endPoint.GetType().FullName}'."),
+            _ => throw new NotSupportedException($"An address of the type {endPoint.GetType()} is not supported."),
         };
 
+        using var time = CreateTimeLimit(options.ConnectTimeout, cancellationToken);
         try
         {
-            await socket.ConnectAsync(endPoint, cancellationToken).ConfigureAwait(false);
-            var networkStream = new NetworkStream(socket, ownsSocket: true);
-            return await ConnectAsync(networkStream, options, leaveOpen: false, cancellationToken).ConfigureAwait(false);
+            await socket.ConnectAsync(endPoint, time.Token).ConfigureAwait(false);
+            return await StartAsync(new NetworkStream(socket, ownsSocket: true), leaveOpen: false, options, time.Token).ConfigureAwait(false);
         }
-        catch
+        catch (Exception exception)
         {
             socket.Dispose();
-            throw;
+            switch (exception)
+            {
+                case OperationCanceledException when !cancellationToken.IsCancellationRequested:
+                    throw CreateConnectTimeout(options, exception);
+                case SocketException:
+                    var address = endPoint is DnsEndPoint dns ? $"{dns.Host}:{dns.Port}" : endPoint.ToString();
+                    throw new QmpConnectionException($"There is no connection to QEMU at {address}: {exception.Message}", exception);
+                default:
+                    throw;
+            }
         }
     }
 
     /// <summary>
-    /// Connects a <see cref="QmpClient"/> to a QMP TCP server.
+    /// Connects to QEMU at a TCP port.
     /// </summary>
-    /// <param name="host">The hostname or IP address.</param>
-    /// <param name="port">The TCP port number.</param>
-    /// <param name="options">Optional client options.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>An initialized and negotiated <see cref="QmpClient"/>.</returns>
-    public static Task<QmpClient> ConnectTcpAsync(
-        string host,
-        int port,
-        QmpClientOptions? options = null,
-        CancellationToken cancellationToken = default)
+    /// <param name="host">The name or the IP address of the computer on which QEMU runs.</param>
+    /// <param name="port">The port.</param>
+    /// <param name="options">The options, or <see langword="null"/> for the default ones.</param>
+    /// <param name="cancellationToken">Stops to connect.</param>
+    /// <returns>The client, which is ready for commands.</returns>
+    /// <exception cref="ArgumentException"><paramref name="host"/> is <see langword="null"/> or empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="port"/> is not between 1 and 65535.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">QEMU has not answered within <see cref="QmpClientOptions.ConnectTimeout"/>. It does this when another client is connected.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses to begin.</exception>
+    /// <exception cref="QmpConnectionException">Nobody listens there, or the connection has ended. A QEMU that has just started needs a moment before it listens.</exception>
+    /// <exception cref="QmpProtocolException">The other side does not speak QMP.</exception>
+    public static Task<QmpClient> ConnectTcpAsync(string host, int port, QmpClientOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
-        if (port is < 1 or > 65535)
-        {
-            throw new ArgumentOutOfRangeException(nameof(port), port, "TCP port must be between 1 and 65535.");
-        }
-
-        EndPoint ep = IPAddress.TryParse(host, out var ip)
-            ? new IPEndPoint(ip, port)
-            : new DnsEndPoint(host, port);
-
-        return ConnectAsync(ep, options, cancellationToken);
+        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port), port, "A TCP port is between 1 and 65535.");
+        return ConnectAsync(IPAddress.TryParse(host, out var address) ? new IPEndPoint(address, port) : new DnsEndPoint(host, port), options, cancellationToken);
     }
 
     /// <summary>
-    /// Connects a <see cref="QmpClient"/> to a QMP Unix domain socket.
+    /// Connects to QEMU at a Unix domain socket.
     /// </summary>
-    /// <param name="socketPath">The filesystem path of the Unix domain socket.</param>
-    /// <param name="options">Optional client options.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>An initialized and negotiated <see cref="QmpClient"/>.</returns>
-    public static Task<QmpClient> ConnectUnixAsync(
-        string socketPath,
-        QmpClientOptions? options = null,
-        CancellationToken cancellationToken = default)
+    /// <param name="socketPath">The path of the socket. Linux allows 107 bytes for it.</param>
+    /// <param name="options">The options, or <see langword="null"/> for the default ones.</param>
+    /// <param name="cancellationToken">Stops to connect.</param>
+    /// <returns>The client, which is ready for commands.</returns>
+    /// <exception cref="ArgumentException"><paramref name="socketPath"/> is <see langword="null"/>, empty or too long.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">QEMU has not answered within <see cref="QmpClientOptions.ConnectTimeout"/>. It does this when another client is connected.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses to begin.</exception>
+    /// <exception cref="QmpConnectionException">Nobody listens there, or the connection has ended. A QEMU that has just started needs a moment before it listens.</exception>
+    /// <exception cref="QmpProtocolException">The other side does not speak QMP.</exception>
+    public static Task<QmpClient> ConnectUnixAsync(string socketPath, QmpClientOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(socketPath);
         return ConnectAsync(new UnixDomainSocketEndPoint(socketPath), options, cancellationToken);
     }
 
     /// <summary>
-    /// Reads asynchronous QMP events emitted by QEMU until the connection closes or <paramref name="cancellationToken"/> is canceled.
+    /// Reads the events of QEMU, until the connection ends.
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>An asynchronous stream of <see cref="QmpEvent"/> items.</returns>
-    public async IAsyncEnumerable<QmpEvent> ReadEventsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    /// <param name="cancellationToken">Stops to read. The events that follow wait for the next reader.</param>
+    /// <returns>The events in their order, beginning with those that have come since the connection or since the last reader.</returns>
+    /// <remarks>
+    /// <para>There is one reader at a time, so that no event goes to the wrong one. A program that needs the events in several places passes them on.</para>
+    /// <para>Events wait in a queue with a limit. When it is full, the oldest ones are dropped: see <see cref="DroppedEventCount"/>.</para>
+    /// <para>The loop ends without an exception when QEMU ends, when the connection breaks, or when the client is disposed.</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Another reader has not ended yet.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="QmpProtocolException">The connection has ended because of something that is not QMP. The events before it come first.</exception>
+    public IAsyncEnumerable<QmpEvent> ReadEventsAsync(CancellationToken cancellationToken = default) => _events.ReadAsync(cancellationToken);
+
+    /// <summary>
+    /// Runs a command without arguments.
+    /// </summary>
+    /// <param name="command">The name of the command, such as <c>query-block</c>.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>The result. Its form depends on the command, and most of those that only do something have an empty object.</returns>
+    /// <exception cref="ArgumentException"><paramref name="command"/> is <see langword="null"/> or empty, or a text has a character that QEMU cannot read (a Unicode noncharacter, such as U+FFFF).</exception>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task<JsonElement> ExecuteAsync(string command, CancellationToken cancellationToken = default)
+        => SendAsync(command, writeArguments: null, _commandTimeout, cancellationToken);
+
+    /// <summary>
+    /// Runs a command.
+    /// </summary>
+    /// <param name="command">The name of the command, such as <c>set_link</c>.</param>
+    /// <param name="arguments">The arguments, such as <c>new JsonObject { ["name"] = "net0", ["up"] = false }</c>, or <see langword="null"/> for none.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>The result. Its form depends on the command, and most of those that only do something have an empty object.</returns>
+    /// <exception cref="ArgumentException"><paramref name="command"/> is <see langword="null"/> or empty, or a text has a character that QEMU cannot read (a Unicode noncharacter, such as U+FFFF).</exception>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task<JsonElement> ExecuteAsync(string command, JsonObject? arguments, CancellationToken cancellationToken = default)
+        => ExecuteAsync(command, arguments, _commandTimeout, cancellationToken);
+
+    /// <summary>
+    /// Runs a command that needs more or less time than others.
+    /// </summary>
+    /// <param name="command">The name of the command, such as <c>human-monitor-command</c>.</param>
+    /// <param name="arguments">The arguments, or <see langword="null"/> for none.</param>
+    /// <param name="timeout">How long to wait for the answer, instead of <see cref="QmpClientOptions.DefaultCommandTimeout"/>. <see cref="Timeout.InfiniteTimeSpan"/> waits until the connection ends.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>The result. Its form depends on the command, and most of those that only do something have an empty object.</returns>
+    /// <exception cref="ArgumentException"><paramref name="command"/> is <see langword="null"/> or empty, or a text has a character that QEMU cannot read (a Unicode noncharacter, such as U+FFFF).</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is not positive.</exception>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task<JsonElement> ExecuteAsync(string command, JsonObject? arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        await foreach (QmpEvent qmpEvent in _eventChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        QmpClientOptions.CheckTimeout(timeout, nameof(timeout));
+        return SendAsync(command, arguments is null ? null : writer =>
         {
-            yield return qmpEvent;
-        }
+            writer.WritePropertyName("arguments"u8);
+            arguments.WriteTo(writer);
+        }, timeout, cancellationToken);
     }
 
     /// <summary>
-    /// Executes an arbitrary QMP command and returns its cloned JSON <c>return</c> payload.
+    /// Runs a command with arguments that are JSON already, for example from <see cref="JsonSerializer"/>.
     /// </summary>
-    /// <param name="command">The QMP command name (for example <c>query-status</c>).</param>
-    /// <param name="arguments">Optional JSON object arguments.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The cloned <see cref="JsonElement"/> from the QMP <c>return</c> field.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="command"/> is empty or <paramref name="arguments"/> is not a JSON object.</exception>
-    /// <exception cref="ObjectDisposedException">Thrown when the client has been disposed.</exception>
-    /// <exception cref="QmpCommandException">Thrown when QEMU returns a structured QMP error.</exception>
-    /// <exception cref="QmpProtocolException">Thrown when the QMP connection fails or disconnects.</exception>
-    /// <exception cref="TimeoutException">Thrown when the command exceeds <see cref="QmpClientOptions.DefaultCommandTimeout"/>.</exception>
-    public Task<JsonElement> ExecuteAsync(string command, JsonElement? arguments = null, CancellationToken cancellationToken = default)
+    /// <param name="command">The name of the command, such as <c>set_link</c>.</param>
+    /// <param name="arguments">The arguments, which are a JSON object.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>The result. Its form depends on the command, and most of those that only do something have an empty object.</returns>
+    /// <exception cref="ArgumentException"><paramref name="command"/> is <see langword="null"/> or empty, <paramref name="arguments"/> is no object, or a text has a character that QEMU cannot read (a Unicode noncharacter, such as U+FFFF).</exception>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task<JsonElement> ExecuteAsync(string command, JsonElement arguments, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(command);
-        if (arguments is { ValueKind: not JsonValueKind.Object and not JsonValueKind.Undefined and not JsonValueKind.Null })
+        if (arguments.ValueKind != JsonValueKind.Object) throw new ArgumentException($"The arguments of a command are a JSON object, and not {arguments.ValueKind}.", nameof(arguments));
+        return SendAsync(command, writer =>
         {
-            throw new ArgumentException("QMP command arguments must be a JSON object.", nameof(arguments));
-        }
-
-        return ExecuteCoreAsync(
-            command,
-            arguments is { ValueKind: JsonValueKind.Object } obj
-                ? (writer =>
-                {
-                    writer.WritePropertyName("arguments");
-                    obj.WriteTo(writer);
-                })
-                : null,
-            _options.DefaultCommandTimeout,
-            cancellationToken);
+            writer.WritePropertyName("arguments"u8);
+            arguments.WriteTo(writer);
+        }, _commandTimeout, cancellationToken);
     }
 
     /// <summary>
-    /// Queries the current VM run-state via <c>query-status</c>.
+    /// Asks whether the virtual machine runs (<c>query-status</c>).
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The current <see cref="QmpVmStatus"/>.</returns>
+    /// <param name="cancellationToken">Stops to wait.</param>
+    /// <returns>The state of the machine.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">There was no answer in time. QEMU can still run the command.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses the command, or it has failed.</exception>
+    /// <exception cref="QmpConnectionException">The connection has ended. Nobody knows whether QEMU has run the command.</exception>
+    /// <exception cref="QmpProtocolException">QEMU has sent something that is not QMP, or more than <see cref="QmpClientOptions.MaxMessageBytes"/>. This ends the connection.</exception>
     public async Task<QmpVmStatus> QueryStatusAsync(CancellationToken cancellationToken = default)
+        => QmpVmStatus.Read(await ExecuteAsync("query-status", cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// Asks which commands this QEMU has (<c>query-commands</c>).
+    /// </summary>
+    /// <param name="cancellationToken">Stops to wait.</param>
+    /// <returns>The names of the commands.</returns>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public async Task<IReadOnlyList<string>> QueryCommandsAsync(CancellationToken cancellationToken = default)
     {
-        JsonElement result = await ExecuteCoreAsync("query-status", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-        return result.Deserialize(QmpJsonContext.Default.QmpVmStatus)
-            ?? throw new QmpProtocolException("QMP 'query-status' returned null.");
+        var result = await ExecuteAsync("query-commands", cancellationToken).ConfigureAwait(false);
+        if (result.ValueKind != JsonValueKind.Array) throw new QmpProtocolException("The answer to 'query-commands' is no list.");
+        var names = new List<string>(result.GetArrayLength());
+        foreach (var command in result.EnumerateArray()) names.Add(command.TryGetString("name"u8) ?? throw new QmpProtocolException("The answer to 'query-commands' has a command without a name."));
+        return names;
     }
 
     /// <summary>
-    /// Queries the list of QMP commands supported by the connected QEMU instance via <c>query-commands</c>.
+    /// Asks for the description of all commands, events and types of this QEMU (<c>query-qmp-schema</c>).
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The list of supported commands.</returns>
-    public async Task<IReadOnlyList<QmpCommandInfo>> QueryCommandsAsync(CancellationToken cancellationToken = default)
-    {
-        JsonElement result = await ExecuteCoreAsync("query-commands", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-        return result.Deserialize(QmpJsonContext.Default.ListQmpCommandInfo)
-            ?? throw new QmpProtocolException("QMP 'query-commands' returned null.");
-    }
+    /// <param name="cancellationToken">Stops to wait.</param>
+    /// <returns>A JSON array with the types. The names of most types are numbers, and only those of commands, events and members are stable.</returns>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task<JsonElement> QueryQmpSchemaAsync(CancellationToken cancellationToken = default) => ExecuteAsync("query-qmp-schema", cancellationToken);
 
     /// <summary>
-    /// Queries the QMP QAPI schema via <c>query-qmp-schema</c>.
+    /// Restarts the virtual machine at once, like its reset button (<c>system_reset</c>). What the guest has not written to its disk is lost.
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The raw JSON array describing the QAPI schema.</returns>
-    public Task<JsonElement> QueryQmpSchemaAsync(CancellationToken cancellationToken = default)
-    {
-        return ExecuteCoreAsync("query-qmp-schema", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken);
-    }
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when QEMU has accepted the command. The event <c>RESET</c> tells that it was done.</returns>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task SystemResetAsync(CancellationToken cancellationToken = default) => ExecuteAsync("system_reset", cancellationToken);
 
     /// <summary>
-    /// Performs a hard system reset of the VM via <c>system_reset</c>.
+    /// Presses the power button of the virtual machine (<c>system_powerdown</c>). The guest decides what it does, and one that does not look at the button goes on.
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    public async Task SystemResetAsync(CancellationToken cancellationToken = default)
-    {
-        _ = await ExecuteCoreAsync("system_reset", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-    }
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when the button is pressed. The event <c>SHUTDOWN</c> tells that the guest has switched the machine off.</returns>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task SystemPowerdownAsync(CancellationToken cancellationToken = default) => ExecuteAsync("system_powerdown", cancellationToken);
 
     /// <summary>
-    /// Sends an ACPI powerdown request to the guest via <c>system_powerdown</c>.
+    /// Pauses the virtual machine (<c>stop</c>). It ends neither QEMU nor this client.
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    public async Task SystemPowerdownAsync(CancellationToken cancellationToken = default)
-    {
-        _ = await ExecuteCoreAsync("system_powerdown", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-    }
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when the machine is paused.</returns>
+    /// <seealso cref="ContAsync"/>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task StopAsync(CancellationToken cancellationToken = default) => ExecuteAsync("stop", cancellationToken);
 
     /// <summary>
-    /// Pauses VM execution via <c>stop</c>.
+    /// Lets a paused virtual machine go on (<c>cont</c>).
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    public async Task StopAsync(CancellationToken cancellationToken = default)
-    {
-        _ = await ExecuteCoreAsync("stop", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-    }
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when the machine runs.</returns>
+    /// <seealso cref="StopAsync"/>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task ContAsync(CancellationToken cancellationToken = default) => ExecuteAsync("cont", cancellationToken);
 
     /// <summary>
-    /// Resumes a paused VM via <c>cont</c>.
+    /// Ends QEMU at once (<c>quit</c>). For the guest, this is like pulling the plug.
     /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    public async Task ContAsync(CancellationToken cancellationToken = default)
-    {
-        _ = await ExecuteCoreAsync("cont", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Requests that QEMU exit cleanly via <c>quit</c>.
-    /// </summary>
-    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when QEMU has accepted the command, or when the connection ends: QEMU does not promise an answer. Its process can run for another moment.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">There was no answer in time. QEMU can still run the command.</exception>
+    /// <exception cref="QmpCommandException">QEMU refuses the command, or it has failed.</exception>
+    /// <exception cref="QmpConnectionException">The connection had ended before.</exception>
+    /// <exception cref="QmpProtocolException">QEMU has sent something that is not QMP, or more than <see cref="QmpClientOptions.MaxMessageBytes"/>. This ends the connection.</exception>
     public async Task QuitAsync(CancellationToken cancellationToken = default)
     {
-        _ = await ExecuteCoreAsync("quit", writeArguments: null, _options.DefaultCommandTimeout, cancellationToken).ConfigureAwait(false);
+        lock (_lock) ThrowIfEnded();
+        try
+        {
+            await ExecuteAsync("quit", cancellationToken).ConfigureAwait(false);
+        }
+        catch (QmpConnectionException)
+        {
+        }
     }
 
     /// <summary>
-    /// Captures the VM display output to a file via <c>screendump</c>.
+    /// Lets QEMU write a picture of the screen to a file (<c>screendump</c>).
     /// </summary>
-    /// <param name="filename">The destination file path written by QEMU.</param>
-    /// <param name="format">Optional image format (<see cref="QmpImageFormat.Ppm"/> or <see cref="QmpImageFormat.Png"/>). Omit (<see langword="null"/>) to let QEMU use its default (PPM).</param>
-    /// <param name="device">Optional QOM device ID of the display console.</param>
-    /// <param name="head">Optional head index on a multi-head display device (requires <paramref name="device"/>).</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="filename"/> is empty or <paramref name="head"/> is provided without <paramref name="device"/>.</exception>
-    public async Task ScreendumpAsync(
-        string filename,
-        QmpImageFormat? format = null,
-        string? device = null,
-        int? head = null,
-        CancellationToken cancellationToken = default)
+    /// <param name="filename">The path of the file on the computer on which QEMU runs. One that is not complete begins at the working directory of QEMU. A file that exists is replaced.</param>
+    /// <param name="format">The format, or <see langword="null"/> for the one of QEMU, which is <see cref="QmpImageFormat.Ppm"/>.</param>
+    /// <param name="device">The ID of the display device, or <see langword="null"/> for the first screen.</param>
+    /// <param name="head">The number of the screen of <paramref name="device"/>, or <see langword="null"/> for its first one.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when the file is complete.</returns>
+    /// <remarks>A QEMU that was built without PNG refuses it with a <see cref="QmpCommandException"/>. Ask for <see cref="QmpImageFormat.Ppm"/> then, and use <see cref="PpmToPngConverter"/>.</remarks>
+    /// <exception cref="ArgumentException"><paramref name="filename"/> is <see langword="null"/> or empty, there is a <paramref name="head"/> without a <paramref name="device"/>, or a text has a character that QEMU cannot read.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="format"/> is unknown, or <paramref name="head"/> is negative.</exception>
+    /// <inheritdoc cref="QueryStatusAsync" path="/exception"/>
+    public Task ScreendumpAsync(string filename, QmpImageFormat? format = null, string? device = null, int? head = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filename);
-        if (head is not null && string.IsNullOrWhiteSpace(device))
+        CheckHead(device, head);
+        var formatName = format switch
         {
-            throw new ArgumentException("The 'head' parameter requires 'device' to be specified.", nameof(head));
-        }
-
-        if (head is < 0)
+            null => null,
+            QmpImageFormat.Ppm => "ppm",
+            QmpImageFormat.Png => "png",
+            _ => throw new ArgumentOutOfRangeException(nameof(format), format, "The format is unknown."),
+        };
+        return SendAsync("screendump", writer =>
         {
-            throw new ArgumentOutOfRangeException(nameof(head), head, "Display head index must be non-negative.");
-        }
-
-        _ = await ExecuteCoreAsync(
-            "screendump",
-            writer =>
-            {
-                writer.WriteStartObject("arguments");
-                writer.WriteString("filename", filename);
-                if (!string.IsNullOrWhiteSpace(device))
-                {
-                    writer.WriteString("device", device);
-                }
-
-                if (head is int headIndex)
-                {
-                    writer.WriteNumber("head", headIndex);
-                }
-
-                if (format is QmpImageFormat fmt)
-                {
-                    writer.WriteString("format", fmt switch
-                    {
-                        QmpImageFormat.Ppm => "ppm",
-                        QmpImageFormat.Png => "png",
-                        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported QMP image format."),
-                    });
-                }
-
-                writer.WriteEndObject();
-            },
-            _options.DefaultCommandTimeout,
-            cancellationToken).ConfigureAwait(false);
+            writer.WriteStartObject("arguments"u8);
+            writer.WriteString("filename"u8, filename);
+            WriteScreen(writer, device, head);
+            if (formatName is not null) writer.WriteString("format"u8, formatName);
+            writer.WriteEndObject();
+        }, _commandTimeout, cancellationToken);
     }
 
     /// <summary>
-    /// Sends a batch of keyboard or pointer input events to the guest via <c>input-send-event</c>.
+    /// Presses keys and buttons and moves the pointer (<c>input-send-event</c>). The guest sees all events of one call together.
     /// </summary>
-    /// <param name="events">The ordered sequence of input events to inject.</param>
-    /// <param name="device">Optional QOM input device ID.</param>
-    /// <param name="head">Optional console head index.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="events"/> is empty or contains null items.</exception>
-    public async Task SendInputEventsAsync(
-        ReadOnlyMemory<QmpInputEvent> events,
-        string? device = null,
-        int? head = null,
-        CancellationToken cancellationToken = default)
+    /// <param name="events">The events in their order, such as those of <see cref="QmpKeyMapper"/>.</param>
+    /// <param name="device">The ID of the display device to which the keyboard or the mouse belongs, for a machine with several of them. Usually <see langword="null"/>.</param>
+    /// <param name="head">The number of the screen of <paramref name="device"/>, or <see langword="null"/> for its first one.</param>
+    /// <param name="cancellationToken">Stops to wait. A command that was already sent is still run.</param>
+    /// <returns>A task that ends when QEMU has given the events to the devices. The guest reads them later.</returns>
+    /// <remarks>
+    /// <para>A keyboard has place for only a few events: 16 for PS/2 and USB. QEMU drops the others without an error. Send a long text in small parts, with a pause between them.</para>
+    /// <para>A key or a button that is pressed stays pressed until an event releases it.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="events"/> is empty or has a <see langword="null"/>, there is a <paramref name="head"/> without a <paramref name="device"/>, or a text has a character that QEMU cannot read.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="head"/> is negative.</exception>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="TimeoutException">There was no answer in time. QEMU can still run the command.</exception>
+    /// <exception cref="QmpCommandException">The machine is paused, it has no such device, or a key is unknown.</exception>
+    /// <exception cref="QmpConnectionException">The connection has ended. Nobody knows whether QEMU has run the command.</exception>
+    /// <exception cref="QmpProtocolException">QEMU has sent something that is not QMP, or more than <see cref="QmpClientOptions.MaxMessageBytes"/>. This ends the connection.</exception>
+    public Task SendInputEventsAsync(ReadOnlySpan<QmpInputEvent> events, string? device = null, int? head = null, CancellationToken cancellationToken = default)
     {
-        if (events.IsEmpty)
+        if (events.IsEmpty) throw new ArgumentException("There is no event.", nameof(events));
+        CheckHead(device, head);
+        var all = events.ToArray();
+        if (Array.IndexOf(all, null) is >= 0 and var index) throw new ArgumentException($"The event {index} is null.", nameof(events));
+        return SendAsync("input-send-event", writer =>
         {
-            throw new ArgumentException("At least one input event must be provided.", nameof(events));
-        }
-
-        if (head is < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(head), head, "Console head index must be non-negative.");
-        }
-
-        _ = await ExecuteCoreAsync(
-            "input-send-event",
-            writer =>
-            {
-                writer.WriteStartObject("arguments");
-                if (!string.IsNullOrWhiteSpace(device))
-                {
-                    writer.WriteString("device", device);
-                }
-
-                if (head is int headIndex)
-                {
-                    writer.WriteNumber("head", headIndex);
-                }
-
-                writer.WriteStartArray("events");
-                ReadOnlySpan<QmpInputEvent> span = events.Span;
-                for (int i = 0; i < span.Length; i++)
-                {
-                    QmpInputEvent evt = span[i] ?? throw new ArgumentException($"Input event at index {i} is null.", nameof(events));
-                    WriteInputEvent(writer, evt);
-                }
-
-                writer.WriteEndArray();
-                writer.WriteEndObject();
-            },
-            _options.DefaultCommandTimeout,
-            cancellationToken).ConfigureAwait(false);
+            writer.WriteStartObject("arguments"u8);
+            WriteScreen(writer, device, head);
+            writer.WriteStartArray("events"u8);
+            foreach (var item in all) item.Write(writer);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }, _commandTimeout, cancellationToken);
     }
 
     /// <summary>
-    /// Disposes the QMP client, cancels background reading, fails any in-flight commands, and closes the underlying stream unless <c>leaveOpen</c> was specified.
+    /// Ends the connection. The virtual machine goes on.
     /// </summary>
+    /// <returns>A task that ends when nobody uses the stream any more. Every call does this, also when another one was first.</returns>
+    /// <remarks>Calls that wait for an answer end with an <see cref="ObjectDisposedException"/>, and the loop of <see cref="ReadEventsAsync"/> ends.</remarks>
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        bool isFirst;
+        lock (_lock)
+        {
+            isFirst = !_isDisposed;
+            _isDisposed = true;
+            EndPending(static () => new ObjectDisposedException(typeof(QmpClient).FullName));
+        }
+
+        if (!isFirst)
+        {
+            await _disposed.Task.ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            // Not Cancel(), which would run in here what waits for the stream.
+            await _stop.CancelAsync().ConfigureAwait(false);
+            await CloseStreamAsync().ConfigureAwait(false); // For a stream that cannot cancel
+            await _reading.ConfigureAwait(false);
+
+            // The last message can still be on its way. The semaphore itself needs no disposal, and calls that come too late still look at it.
+            await _writing.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            _stop.Dispose();
+            _writing.Release();
+        }
+        finally
+        {
+            _disposed.TrySetResult();
+        }
+    }
+
+    /// <summary>Reads the greeting and begins.</summary>
+    private static async Task<QmpClient> StartAsync(Stream stream, bool leaveOpen, QmpClientOptions options, CancellationToken cancellationToken)
+    {
+        QmpClient? client = null;
+        try
+        {
+            var reader = new BoundedLineReader(stream, options.MaxMessageBytes);
+            ReadOnlyMemory<byte> line;
+            do line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) ?? throw new QmpConnectionException("QEMU has ended the connection before its greeting.");
+            while (QmpMessage.IsBlank(line.Span));
+
+            client = new QmpClient(stream, leaveOpen, options, QmpMessage.ReadGreeting(line), reader);
+            await client.SendAsync("qmp_capabilities", writeArguments: null, Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            return client;
+        }
+        catch (Exception exception)
+        {
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (!leaveOpen)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+            if (exception is OperationCanceledException or QmpException) throw;
+            throw new QmpConnectionException($"The connection to QEMU has failed: {exception.Message}", exception);
+        }
+    }
+
+    private Task<JsonElement> SendAsync(string command, Action<Utf8JsonWriter>? writeArguments, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        var id = $"qmp-{Interlocked.Increment(ref _lastId)}";
+        return SendAsync(command, id, QmpMessage.WriteCommand(command, id, writeArguments), timeout, cancellationToken);
+    }
+
+    private async Task<JsonElement> SendAsync(string command, string id, byte[] message, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var pending = new PendingCommand(command);
+        lock (_lock)
+        {
+            ThrowIfEnded();
+            _pending.Add(id, pending);
+        }
+
+        using var time = CreateTimeLimit(timeout, cancellationToken);
+        try
+        {
+            // It never fails. When it cannot write, the connection ends, and the call with it.
+            _ = WriteAsync(id, message, time.Token);
+            var answer = await pending.Answer.Task.WaitAsync(time.Token).ConfigureAwait(false);
+            return answer.Error is null ? answer.Result : throw answer.Error;
+        }
+        catch (OperationCanceledException exception)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new TimeoutException($"QEMU has not answered '{command}' within {timeout.TotalSeconds:0.###} s.", exception);
+        }
+        finally
+        {
+            lock (_lock) _pending.Remove(id);
+        }
+    }
+
+    /// <summary>
+    /// Writes a message when it is its turn. One whose call has ended by then is left out. After its first byte, the end of the call does not stop it: half of a message would end the connection for all others.
+    /// </summary>
+    private async Task WriteAsync(string id, byte[] message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _writing.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
         {
             return;
         }
 
-        OnTransportFault(new ObjectDisposedException(nameof(QmpClient)));
-
-        if (!_leaveOpen)
-        {
-            try
-            {
-                await _stream.DisposeAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore transport teardown errors during disposal.
-            }
-        }
-
-        if (_readLoopTask is not null)
-        {
-            try
-            {
-                await _readLoopTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Reader loop handles and stores its own faults.
-            }
-        }
-
-        // Wait for the active writer, but do not dispose a semaphore that callers may
-        // still be leaving/entering. SemaphoreSlim owns no OS handle unless requested.
-        await _writeLock.WaitAsync().ConfigureAwait(false);
-        _writeLock.Release();
-        lock (_stateLock)
-        {
-            _lifetimeCts.Dispose();
-        }
-    }
-
-    private void StartReadLoop()
-    {
-        _readLoopTask = Task.Run(ReadLoopAsync);
-    }
-
-    private async Task NegotiateCapabilitiesAsync(CancellationToken handshakeToken, CancellationToken callerToken)
-    {
-        bool requestOob = _options.EnableOutOfBand &&
-            Greeting.Capabilities.Any(c => string.Equals(c, "oob", StringComparison.Ordinal));
-
-        Action<Utf8JsonWriter>? writeArgs = requestOob
-            ? writer =>
-            {
-                writer.WriteStartObject("arguments");
-                writer.WriteStartArray("enable");
-                writer.WriteStringValue("oob");
-                writer.WriteEndArray();
-                writer.WriteEndObject();
-            }
-            : null;
-
         try
         {
-            _ = await ExecuteCoreAsync("qmp_capabilities", writeArgs, Timeout.InfiniteTimeSpan, handshakeToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && _options.HandshakeTimeout != Timeout.InfiniteTimeSpan)
-        {
-            throw new TimeoutException($"Timed out waiting for QMP 'qmp_capabilities' response after {_options.HandshakeTimeout}.");
-        }
-    }
-
-    private async Task<JsonElement> ExecuteCoreAsync(
-        string command,
-        Action<Utf8JsonWriter>? writeArguments,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
-    {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (!_isConnected)
-        {
-            throw CreateDisconnectedException();
-        }
-
-        string id = $"qmp-{Interlocked.Increment(ref _nextCommandId)}";
-        // Validate and serialize before registering: argument/serialization failures
-        // must never leave an entry that no response can complete.
-        byte[] payload = SerializeCommand(command, id, writeArguments);
-        using var timeoutCts = CreateTimeoutCts(timeout, cancellationToken);
-        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, _lifetimeToken);
-        CancellationToken effectiveToken = operationCts.Token;
-        var pending = new PendingCommand();
-        lock (_stateLock)
-        {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (!_isConnected)
+            lock (_lock)
             {
-                throw CreateDisconnectedException();
+                if (_end is not null || !_pending.ContainsKey(id)) return;
             }
-
-            if (!_pendingCommands.TryAdd(id, pending))
-            {
-                throw new QmpProtocolException($"Duplicate internal QMP command id '{id}'.");
-            }
+            await _stream.WriteAsync(message, _stopToken).ConfigureAwait(false);
+            await _stream.FlushAsync(_stopToken).ConfigureAwait(false);
         }
-
-        try
+        catch (Exception exception)
         {
-            await _writeLock.WaitAsync(effectiveToken).ConfigureAwait(false);
-            try
-            {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-                if (!_isConnected) throw CreateDisconnectedException();
-                effectiveToken.ThrowIfCancellationRequested();
-                try
-                {
-                    await _stream.WriteAsync(payload, effectiveToken).ConfigureAwait(false);
-                    await _stream.FlushAsync(effectiveToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    // A canceled/failed write may have sent a partial JSON frame.
-                    // The connection cannot safely carry another command.
-                    OnTransportFault(new QmpProtocolException($"Failed to write QMP command '{command}'.", ex));
-                    if (ex is OperationCanceledException) throw;
-                    throw CreateDisconnectedException();
-                }
-            }
-            finally
-            {
-                _writeLock.Release();
-            }
-
-            // Wait only on caller cancellation/timeout here: OnTransportFault already completes
-            // every still-pending command via FailAllPending. Linking _lifetimeToken into WaitAsync
-            // would race with a valid response immediately followed by peer EOF (e.g., QMP 'quit').
-            QmpRawResponse response = await pending.Completion.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-            if (response.Fault is not null) throw response.Fault;
-            if (response.ErrorClass is not null)
-            {
-                throw new QmpCommandException(response.ErrorClass, response.ErrorDescription ?? string.Empty, command);
-            }
-
-            return response.ReturnValue;
-        }
-        catch (OperationCanceledException)
-        {
-            if (cancellationToken.IsCancellationRequested) throw;
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (timeout != Timeout.InfiniteTimeSpan && timeoutCts.IsCancellationRequested)
-                throw new TimeoutException($"QMP command '{command}' timed out after {timeout}.");
-            if (!_isConnected) throw CreateDisconnectedException();
-            throw;
+            // Nothing can follow half of a message. But the reader goes on until its end: QEMU can have answered other calls before it ended.
+            lock (_lock) _end ??= new EndReason($"The connection to QEMU is broken: {exception.Message}", exception);
+            _stop.CancelAfter(s_maxLastAnswers);
         }
         finally
         {
-            _pendingCommands.TryRemove(id, out _);
+            _writing.Release();
         }
     }
 
-    private async Task ReadLoopAsync()
+    /// <summary>Receives messages until the connection ends, and then ends all that waits for one.</summary>
+    private async Task ReadAsync()
     {
+        EndReason reason;
         try
         {
-            while (!_lifetimeCts.IsCancellationRequested)
+            while (await _reader.ReadLineAsync(_stopToken).ConfigureAwait(false) is { } line)
             {
-                ReadOnlyMemory<byte>? line = await _lineReader.ReadLineAsync(_lifetimeCts.Token).ConfigureAwait(false);
-                if (line is null)
-                {
-                    OnTransportFault(new QmpProtocolException("QMP connection closed by peer."));
-                    return;
-                }
-
-                ReadOnlyMemory<byte> payload = line.Value;
-                if (IsWhitespaceOnly(payload.Span))
-                {
-                    continue;
-                }
-
-                await ProcessIncomingMessageAsync(payload, _lifetimeCts.Token).ConfigureAwait(false);
+                if (!QmpMessage.IsBlank(line.Span)) Receive(line);
             }
+            reason = new EndReason("QEMU has ended the connection.");
         }
-        catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+        catch (QmpException exception)
         {
-            // Clean shutdown initiated by DisposeAsync.
+            reason = new EndReason(exception.Message, exception.InnerException, exception is QmpProtocolException);
         }
-        catch (QmpProtocolException ex)
+        catch (Exception exception)
         {
-            OnTransportFault(ex);
+            reason = new EndReason($"The connection to QEMU is broken: {exception.Message}", exception);
         }
-        catch (Exception ex)
+
+        lock (_lock)
         {
-            OnTransportFault(new QmpProtocolException($"QMP transport read error: {ex.Message}", ex));
+            reason = _end ??= reason;
+            EndPending(reason.CreateException);
         }
-        finally
-        {
-            _isConnected = false;
-            _eventChannel.Writer.TryComplete();
-        }
+        _events.Complete(reason.IsProtocolFault ? reason.CreateException() : null);
+
+        // QEMU accepts the next client only when this one has gone.
+        await _stop.CancelAsync().ConfigureAwait(false);
+        await CloseStreamAsync().ConfigureAwait(false);
     }
 
-    private async ValueTask ProcessIncomingMessageAsync(ReadOnlyMemory<byte> lineBytes, CancellationToken cancellationToken)
+    private void Receive(ReadOnlyMemory<byte> line)
     {
-        JsonDocument doc;
+        using var document = QmpMessage.Parse(line);
+        var message = document.RootElement;
+        if (message.TryGetProperty("event"u8, out _))
+        {
+            _events.Add(QmpEvent.Read(message), line.Length);
+            return;
+        }
+
+        var hasResult = message.TryGetProperty("return"u8, out var result);
+        if (!hasResult && !message.TryGetProperty("error"u8, out result)) throw new QmpProtocolException("QEMU has sent a message that is neither an event nor an answer.");
+        if (message.TryGetString("id"u8) is not { } id)
+        {
+            // Each command has a number, but QEMU does not know it when it cannot read the command.
+            throw new QmpProtocolException(hasResult ? "QEMU has sent an answer without the number of its command." : $"QEMU could not read a command: {result.TryGetString("desc"u8)}");
+        }
+
+        PendingCommand? pending;
+        lock (_lock) _pending.Remove(id, out pending);
+        pending?.Answer.TrySetResult(hasResult
+            ? new Answer(result.Clone(), Error: null)
+            : new Answer(default, new QmpCommandException(result.TryGetString("class"u8) ?? "GenericError", result.TryGetString("desc"u8) ?? "", pending.Command)));
+    }
+
+    /// <summary>Ends the calls that wait, each one with an exception of its own. The caller has the lock.</summary>
+    private void EndPending(Func<Exception> createException)
+    {
+        foreach (var pending in _pending.Values) pending.Answer.TrySetResult(new Answer(default, createException()));
+        _pending.Clear();
+    }
+
+    /// <summary>Checks that a call can begin. The caller has the lock.</summary>
+    private void ThrowIfEnded()
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        if (_end is { } reason) throw reason.CreateException();
+    }
+
+    private async Task CloseStreamAsync()
+    {
+        if (_leaveOpen || Interlocked.Exchange(ref _isClosed, true)) return;
         try
         {
-            doc = JsonDocument.Parse(lineBytes);
+            await _stream.DisposeAsync().ConfigureAwait(false);
         }
-        catch (JsonException ex)
+        catch
         {
-            throw new QmpProtocolException($"Invalid JSON received on QMP stream: {ex.Message}", ex);
-        }
-
-        using (doc)
-        {
-            JsonElement root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                throw new QmpProtocolException($"Expected JSON object on QMP stream, received {root.ValueKind}.");
-            }
-
-            // Asynchronous event: { "event": "...", "timestamp": ..., "data": ... }
-            if (root.TryGetProperty("event", out JsonElement eventNameProp))
-            {
-                if (eventNameProp.ValueKind != JsonValueKind.String)
-                {
-                    throw new QmpProtocolException("QMP event message has non-string 'event' property.");
-                }
-
-                QmpTimestamp? timestamp = null;
-                if (root.TryGetProperty("timestamp", out JsonElement tsProp) && tsProp.ValueKind == JsonValueKind.Object)
-                {
-                    long seconds = tsProp.TryGetProperty("seconds", out var secProp) && secProp.TryGetInt64(out var s) ? s : 0;
-                    long micros = tsProp.TryGetProperty("microseconds", out var usProp) && usProp.TryGetInt64(out var u) ? u : 0;
-                    timestamp = new QmpTimestamp(seconds, micros);
-                }
-
-                JsonElement? data = root.TryGetProperty("data", out JsonElement dataProp)
-                    ? dataProp.Clone()
-                    : null;
-
-                var qmpEvent = new QmpEvent(eventNameProp.GetString()!, timestamp, data);
-
-                if (!_eventChannel.Writer.TryWrite(qmpEvent))
-                {
-                    await _eventChannel.Writer.WriteAsync(qmpEvent, cancellationToken).ConfigureAwait(false);
-                }
-
-                foreach (Delegate handler in EventReceived?.GetInvocationList() ?? [])
-                {
-                    try
-                    {
-                        ((Action<QmpEvent>)handler)(qmpEvent);
-                    }
-                    catch
-                    {
-                        // Isolate subscriber exceptions so the protocol reader loop remains healthy.
-                    }
-                }
-
-                return;
-            }
-
-            // Correlated command response: { "id": ..., "return": ... } or { "id": ..., "error": { "class": ..., "desc": ... } }
-            string? responseId = TryReadId(root);
-            if (responseId is null)
-            {
-                throw new QmpProtocolException("QMP response is missing a valid command id.");
-            }
-
-            if (root.TryGetProperty("return", out JsonElement returnProp))
-            {
-                if (responseId is not null && _pendingCommands.TryRemove(responseId, out PendingCommand? pending))
-                {
-                    pending.Completion.TrySetResult(QmpRawResponse.Success(returnProp.Clone()));
-                }
-
-                return;
-            }
-
-            if (root.TryGetProperty("error", out JsonElement errorProp) && errorProp.ValueKind == JsonValueKind.Object)
-            {
-                string errorClass = errorProp.TryGetProperty("class", out var clsProp) && clsProp.ValueKind == JsonValueKind.String
-                    ? clsProp.GetString()!
-                    : "GenericError";
-                string errorDesc = errorProp.TryGetProperty("desc", out var descProp) && descProp.ValueKind == JsonValueKind.String
-                    ? descProp.GetString()!
-                    : string.Empty;
-
-                if (responseId is not null && _pendingCommands.TryRemove(responseId, out PendingCommand? pending))
-                {
-                    pending.Completion.TrySetResult(QmpRawResponse.Error(errorClass, errorDesc));
-                    return;
-                }
-
-                return;
-            }
-
-            throw new QmpProtocolException("Received unrecognized QMP JSON object without 'event', 'return', or 'error'.");
+            // It ends anyway, and there is nothing that somebody could do.
         }
     }
 
-    private void OnTransportFault(Exception exception)
+    private static void WriteScreen(Utf8JsonWriter writer, string? device, int? head)
     {
-        lock (_stateLock)
-        {
-            if (_disconnectException is not null) return;
-            _isConnected = false;
-            _disconnectException = exception;
-            FailAllPending(exception);
-            _eventChannel.Writer.TryComplete();
-            _lifetimeCts.Cancel();
-        }
+        if (device is not null) writer.WriteString("device"u8, device);
+        if (head is { } number) writer.WriteNumber("head"u8, number);
     }
 
-    private void FailAllPending(Exception exception)
+    private static void CheckHead(string? device, int? head)
     {
-        foreach (var kvp in _pendingCommands)
-        {
-            if (_pendingCommands.TryRemove(kvp.Key, out PendingCommand? pending))
-            {
-                pending.Completion.TrySetResult(new QmpRawResponse(default, null, null, exception));
-            }
-        }
+        if (head is null) return;
+        ArgumentOutOfRangeException.ThrowIfNegative(head.GetValueOrDefault(), nameof(head));
+        if (device is null) throw new ArgumentException("The number of a screen needs its device.", nameof(head));
     }
 
-    private Exception CreateDisconnectedException()
+    private static CancellationTokenSource CreateTimeLimit(TimeSpan timeout, CancellationToken cancellationToken)
     {
-        return _disconnectException ?? new QmpProtocolException("QMP client is disconnected.");
+        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        source.CancelAfter(timeout);
+        return source;
     }
 
-    private static async Task<QmpGreeting> ReadGreetingAsync(BoundedLineReader reader, CancellationToken cancellationToken)
+    private static TimeoutException CreateConnectTimeout(QmpClientOptions options, Exception exception)
+        => new($"QEMU has not answered within {options.ConnectTimeout.TotalSeconds:0.###} s. It serves one client at a time, so another program can be connected.", exception);
+
+    private sealed class PendingCommand(string command)
     {
-        while (true)
-        {
-            ReadOnlyMemory<byte>? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (line is null)
-            {
-                throw new QmpProtocolException("QMP stream closed before receiving server greeting.");
-            }
+        public string Command => command;
 
-            if (IsWhitespaceOnly(line.Value.Span))
-            {
-                continue;
-            }
-
-            JsonDocument doc;
-            try
-            {
-                doc = JsonDocument.Parse(line.Value);
-            }
-            catch (JsonException ex)
-            {
-                throw new QmpProtocolException($"Invalid JSON in QMP greeting: {ex.Message}", ex);
-            }
-
-            using (doc)
-            {
-                JsonElement root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("QMP", out JsonElement qmpProp) || qmpProp.ValueKind != JsonValueKind.Object)
-                {
-                    throw new QmpProtocolException("Invalid QMP greeting: expected top-level 'QMP' object.");
-                }
-
-                if (!qmpProp.TryGetProperty("version", out JsonElement versionProp) || versionProp.ValueKind != JsonValueKind.Object ||
-                    !versionProp.TryGetProperty("qemu", out JsonElement qemuProp) || qemuProp.ValueKind != JsonValueKind.Object ||
-                    !versionProp.TryGetProperty("package", out JsonElement packageProp) || packageProp.ValueKind != JsonValueKind.String)
-                {
-                    throw new QmpProtocolException("Invalid QMP greeting: expected version.qemu and version.package.");
-                }
-
-                int major = ReadVersionPart(qemuProp, "major");
-                int minor = ReadVersionPart(qemuProp, "minor");
-                int micro = ReadVersionPart(qemuProp, "micro");
-                var capabilities = new List<string>();
-                if (!qmpProp.TryGetProperty("capabilities", out JsonElement capsProp) || capsProp.ValueKind != JsonValueKind.Array)
-                    throw new QmpProtocolException("Invalid QMP greeting: expected capabilities array.");
-                foreach (JsonElement cap in capsProp.EnumerateArray())
-                {
-                    if (cap.ValueKind != JsonValueKind.String)
-                        throw new QmpProtocolException("Invalid QMP greeting: capabilities must contain strings.");
-                    capabilities.Add(cap.GetString()!);
-                }
-
-                return new QmpGreeting(new QmpVersion(major, minor, micro, packageProp.GetString()!), capabilities);
-            }
-        }
+        /// <summary>Gets the answer. An error is a normal value here: nobody looks at it when the call was cancelled at the same time.</summary>
+        public TaskCompletionSource<Answer> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private static int ReadVersionPart(JsonElement version, string name)
+    private readonly record struct Answer(JsonElement Result, Exception? Error);
+
+    private sealed record EndReason(string Message, Exception? Cause = null, bool IsProtocolFault = false)
     {
-        if (!version.TryGetProperty(name, out JsonElement part) || part.ValueKind != JsonValueKind.Number ||
-            !part.TryGetInt32(out int value) || value < 0)
-            throw new QmpProtocolException($"Invalid QMP greeting: version.qemu.{name} must be a non-negative integer.");
-        return value;
-    }
-
-    private static byte[] SerializeCommand(string command, string id, Action<Utf8JsonWriter>? writeArguments)
-    {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("execute", command);
-            writer.WriteString("id", id);
-            writeArguments?.Invoke(writer);
-            writer.WriteEndObject();
-        }
-
-        // Append CRLF line delimiter required by QMP.
-        Span<byte> newline = buffer.GetSpan(2);
-        newline[0] = (byte)'\r';
-        newline[1] = (byte)'\n';
-        buffer.Advance(2);
-
-        return buffer.WrittenSpan.ToArray();
-    }
-
-    private static void WriteInputEvent(Utf8JsonWriter writer, QmpInputEvent evt)
-    {
-        writer.WriteStartObject();
-        switch (evt)
-        {
-            case QmpKeyEvent keyEvent:
-                writer.WriteString("type", "key");
-                writer.WriteStartObject("data");
-                writer.WriteBoolean("down", keyEvent.Down);
-                writer.WriteStartObject("key");
-                if (keyEvent.Key.Kind == QmpKeyValueKind.QCode)
-                {
-                    writer.WriteString("type", "qcode");
-                    writer.WriteString("data", keyEvent.Key.QCode);
-                }
-                else
-                {
-                    writer.WriteString("type", "number");
-                    writer.WriteNumber("data", keyEvent.Key.Number);
-                }
-
-                writer.WriteEndObject();
-                writer.WriteEndObject();
-                break;
-
-            case QmpButtonEvent buttonEvent:
-                writer.WriteString("type", "btn");
-                writer.WriteStartObject("data");
-                writer.WriteBoolean("down", buttonEvent.Down);
-                writer.WriteString("button", buttonEvent.Button switch
-                {
-                    QmpInputButton.Left => "left",
-                    QmpInputButton.Middle => "middle",
-                    QmpInputButton.Right => "right",
-                    QmpInputButton.WheelUp => "wheel-up",
-                    QmpInputButton.WheelDown => "wheel-down",
-                    QmpInputButton.Side => "side",
-                    QmpInputButton.Extra => "extra",
-                    _ => throw new ArgumentOutOfRangeException(nameof(evt), buttonEvent.Button, "Unsupported QMP pointer button."),
-                });
-                writer.WriteEndObject();
-                break;
-
-            case QmpRelEvent relEvent:
-                writer.WriteString("type", "rel");
-                writer.WriteStartObject("data");
-                writer.WriteString("axis", relEvent.Axis == QmpInputAxis.X ? "x" : "y");
-                writer.WriteNumber("value", relEvent.Value);
-                writer.WriteEndObject();
-                break;
-
-            case QmpAbsEvent absEvent:
-                writer.WriteString("type", "abs");
-                writer.WriteStartObject("data");
-                writer.WriteString("axis", absEvent.Axis == QmpInputAxis.X ? "x" : "y");
-                writer.WriteNumber("value", absEvent.Value);
-                writer.WriteEndObject();
-                break;
-
-            default:
-                throw new NotSupportedException($"Unsupported QMP input event type '{evt.GetType().FullName}'.");
-        }
-
-        writer.WriteEndObject();
-    }
-
-    private static string? TryReadId(JsonElement root)
-    {
-        if (!root.TryGetProperty("id", out JsonElement idProp))
-        {
-            return null;
-        }
-
-        return idProp.ValueKind switch
-        {
-            JsonValueKind.String => idProp.GetString(),
-            JsonValueKind.Number => idProp.GetRawText(),
-            _ => null,
-        };
-    }
-
-    private static bool IsWhitespaceOnly(ReadOnlySpan<byte> span)
-    {
-        for (int i = 0; i < span.Length; i++)
-        {
-            if (span[i] is not ((byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static CancellationTokenSource CreateTimeoutCts(TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (timeout != Timeout.InfiniteTimeSpan)
-        {
-            cts.CancelAfter(timeout);
-        }
-
-        return cts;
-    }
-
-    private sealed class PendingCommand
-    {
-        public TaskCompletionSource<QmpRawResponse> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-
-    private readonly record struct QmpRawResponse(JsonElement ReturnValue, string? ErrorClass, string? ErrorDescription, Exception? Fault = null)
-    {
-        public static QmpRawResponse Success(JsonElement returnValue) => new(returnValue, null, null);
-        public static QmpRawResponse Error(string errorClass, string errorDescription) => new(default, errorClass, errorDescription);
+        public QmpException CreateException() => IsProtocolFault ? new QmpProtocolException(Message, Cause) : new QmpConnectionException(Message, Cause);
     }
 }

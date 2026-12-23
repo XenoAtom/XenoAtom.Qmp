@@ -5,8 +5,7 @@
 namespace XenoAtom.Qmp;
 
 /// <summary>
-/// Reads newline-delimited UTF-8 JSON frames from a <see cref="Stream"/> while enforcing a hard upper byte bound
-/// and handling arbitrary TCP chunk fragmentation or coalescing.
+/// Reads the lines of a <see cref="Stream"/>, however it splits or joins them, up to a limit for the length of one line.
 /// </summary>
 internal sealed class BoundedLineReader
 {
@@ -19,28 +18,23 @@ internal sealed class BoundedLineReader
 
     public BoundedLineReader(Stream stream, int maxLineBytes)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-        if (maxLineBytes < 1 || maxLineBytes > int.MaxValue - 2)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxLineBytes));
-        }
         _stream = stream;
         _maxLineBytes = maxLineBytes;
         _buffer = new byte[Math.Min(8192, maxLineBytes + 2)];
     }
 
     /// <summary>
-    /// Reads the next line (excluding <c>\n</c> and optional preceding <c>\r</c>).
-    /// The returned memory slice remains valid only until the next call to <see cref="ReadLineAsync"/>.
-    /// Returns <see langword="null"/> on clean end-of-stream.
+    /// Reads the next line.
     /// </summary>
+    /// <returns>The line without its end, which can be <c>\n</c> or <c>\r\n</c>, or <see langword="null"/> at the end of the stream. It is valid until the next call.</returns>
+    /// <exception cref="QmpProtocolException">The line is too long.</exception>
+    /// <exception cref="QmpConnectionException">The stream ends in the middle of a line.</exception>
     public async ValueTask<ReadOnlyMemory<byte>?> ReadLineAsync(CancellationToken cancellationToken)
     {
         while (true)
         {
             ReadOnlySpan<byte> active = _buffer.AsSpan(_start, _end - _start);
-            // Scan only newly received bytes, avoiding quadratic work for a large
-            // frame delivered a byte at a time.
+            // Only the new bytes. A long line that comes in small parts would need a very long time otherwise.
             int newlineIndex = active[_scanOffset..].IndexOf((byte)'\n');
             if (newlineIndex >= 0)
             {
@@ -62,7 +56,7 @@ internal sealed class BoundedLineReader
 
                 if (lineLength > _maxLineBytes)
                 {
-                    throw new QmpProtocolException($"QMP message exceeded maximum frame size of {_maxLineBytes} bytes.");
+                    throw new QmpProtocolException($"QEMU has sent a message with more than {_maxLineBytes} bytes, which is the limit of {nameof(QmpClientOptions.MaxMessageBytes)}.");
                 }
 
                 return _buffer.AsMemory(lineStart, lineLength);
@@ -70,10 +64,10 @@ internal sealed class BoundedLineReader
             _scanOffset = active.Length;
 
             int bufferedLength = _end - _start;
-            // Even if the last buffered byte is '\r' and the next unread byte is '\n', bufferedLength > _maxLineBytes + 1 guarantees overflow.
+            // One more byte is possible: a '\r' that belongs to the end of the line.
             if (bufferedLength > _maxLineBytes + 1 || (bufferedLength == _maxLineBytes + 1 && _buffer[_end - 1] != (byte)'\r'))
             {
-                throw new QmpProtocolException($"QMP message exceeded maximum frame size of {_maxLineBytes} bytes.");
+                throw new QmpProtocolException($"QEMU has sent a message with more than {_maxLineBytes} bytes, which is the limit of {nameof(QmpClientOptions.MaxMessageBytes)}.");
             }
 
             if (_start > 0)
@@ -92,7 +86,7 @@ internal sealed class BoundedLineReader
                 int maxBufferSize = _maxLineBytes + 2;
                 if (_buffer.Length >= maxBufferSize)
                 {
-                    throw new QmpProtocolException($"QMP message exceeded maximum frame size of {_maxLineBytes} bytes.");
+                    throw new QmpProtocolException($"QEMU has sent a message with more than {_maxLineBytes} bytes, which is the limit of {nameof(QmpClientOptions.MaxMessageBytes)}.");
                 }
 
                 int nextSize = (int)Math.Min((long)_buffer.Length * 2, maxBufferSize);
@@ -110,7 +104,7 @@ internal sealed class BoundedLineReader
                 _start = 0;
                 _end = 0;
                 _scanOffset = 0;
-                throw new QmpProtocolException("Unexpected end of QMP stream while reading an incomplete JSON message.");
+                throw new QmpConnectionException("QEMU has ended the connection in the middle of a message.");
             }
 
             _end += bytesRead;

@@ -8,20 +8,13 @@ using System.Buffers.Binary;
 namespace XenoAtom.Qmp;
 
 /// <summary>
-/// Pure-C# converter from binary Portable Pixmap (PPM P6) images to 24-bit RGB PNG images.
-/// Used as a zero-dependency fallback when QEMU <c>screendump</c> does not support native PNG output.
+/// Converts the pictures of <see cref="QmpClient.ScreendumpAsync"/> to PNG, for a QEMU that cannot write PNG itself.
 /// </summary>
+/// <remarks>It reads binary PPM files (P6) with 8 or 16 bits for each color, up to 16,384 pixels wide and high and up to 64 million pixels.</remarks>
 public static class PpmToPngConverter
 {
-    /// <summary>
-    /// Maximum supported image width or height in pixels.
-    /// </summary>
-    public const int MaxDimension = 16384;
-
-    /// <summary>
-    /// Maximum supported total pixel count (64 megapixels).
-    /// </summary>
-    public const long MaxPixelCount = 64L * 1024 * 1024;
+    private const int MaxDimension = 16384;
+    private const long MaxPixelCount = 64L * 1024 * 1024;
 
     /// <summary>
     /// Converts a binary PPM (P6) image buffer into a valid 24-bit RGB PNG image.
@@ -43,41 +36,6 @@ public static class PpmToPngConverter
 
         ReadOnlySpan<byte> pixels = ppmData.Slice(pixelDataOffset, (int)expectedPixelBytes);
         return EncodeRgbPng(width, height, maxVal, pixels);
-    }
-
-    /// <summary>
-    /// Converts a binary PPM (P6) stream into a 24-bit RGB PNG written to <paramref name="output"/>.
-    /// </summary>
-    /// <param name="input">The readable PPM P6 input stream.</param>
-    /// <param name="output">The writable PNG output stream.</param>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="input"/> or <paramref name="output"/> is null.</exception>
-    /// <exception cref="InvalidDataException">Thrown when the input stream is not a valid P6 PPM image.</exception>
-    public static void Convert(Stream input, Stream output)
-    {
-        ArgumentNullException.ThrowIfNull(input);
-        ArgumentNullException.ThrowIfNull(output);
-
-        using var memory = new MemoryStream();
-        const long maxInputBytes = MaxPixelCount * 6 + 65536;
-        if (input.CanSeek && input.Length - input.Position > maxInputBytes)
-            throw new InvalidDataException("PPM stream exceeds the maximum supported input size.");
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
-        try
-        {
-            int read;
-            while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
-            {
-                if (memory.Length + read > maxInputBytes)
-                    throw new InvalidDataException("PPM stream exceeds the maximum supported input size.");
-                memory.Write(buffer, 0, read);
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-        byte[] png = Convert(memory.GetBuffer().AsSpan(0, (int)memory.Length));
-        output.Write(png, 0, png.Length);
     }
 
     /// <summary>
