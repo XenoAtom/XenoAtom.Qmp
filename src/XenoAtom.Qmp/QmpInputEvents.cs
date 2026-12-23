@@ -290,7 +290,7 @@ public sealed class QmpAbsEvent : QmpInputEvent
     public int Value { get; }
 
     /// <summary>
-    /// Scales a pixel coordinate within a display dimension into the QMP absolute range <c>[0, 32767]</c>.
+    /// Scales a pixel of the screen to the absolute range <c>[0, 32767]</c>. The value is the middle of the pixel, so that the guest does not round it to the one beside it.
     /// </summary>
     /// <param name="pixel">The 0-based pixel coordinate (clamped to <c>[0, displayDimension - 1]</c>).</param>
     /// <param name="displayDimension">The display width or height in pixels (must be greater than 0).</param>
@@ -303,13 +303,8 @@ public sealed class QmpAbsEvent : QmpInputEvent
             throw new ArgumentOutOfRangeException(nameof(displayDimension), displayDimension, "Display dimension must be greater than zero.");
         }
 
-        if (displayDimension == 1)
-        {
-            return 0;
-        }
-
-        int clamped = Math.Clamp(pixel, 0, displayDimension - 1);
-        return (int)Math.Clamp(Math.Round((double)clamped * MaxValue / (displayDimension - 1)), MinValue, MaxValue);
+        pixel = Math.Clamp(pixel, 0, displayDimension - 1);
+        return (int)((2L * pixel + 1) * MaxValue / (2L * displayDimension));
     }
 
     /// <summary>

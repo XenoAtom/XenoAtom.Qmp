@@ -164,7 +164,7 @@ public static class QmpKeyMapper
             "capslock" => "caps_lock",
             "numlock" => "num_lock",
             "scrolllock" => "scroll_lock",
-            "printscreen" or "prtsc" => "sysrq",
+            "printscreen" or "prtsc" => "print",
             _ => trimmed,
         };
 

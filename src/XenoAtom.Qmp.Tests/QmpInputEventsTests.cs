@@ -78,17 +78,16 @@ public sealed class QmpInputEventsTests
     [TestMethod]
     public void QmpAbsEvent_ScalingAndBoundsValidation()
     {
-        Assert.AreEqual(0, QmpAbsEvent.ScalePixelToAbs(0, 1920));
-        Assert.AreEqual(32767, QmpAbsEvent.ScalePixelToAbs(1919, 1920));
-        Assert.AreEqual(0, QmpAbsEvent.ScalePixelToAbs(-10, 1920));
-        Assert.AreEqual(32767, QmpAbsEvent.ScalePixelToAbs(5000, 1920));
-        Assert.AreEqual(0, QmpAbsEvent.ScalePixelToAbs(0, 1));
+        // Outside of the screen is its edge.
+        Assert.AreEqual(QmpAbsEvent.ScalePixelToAbs(0, 1920), QmpAbsEvent.ScalePixelToAbs(-10, 1920));
+        Assert.AreEqual(QmpAbsEvent.ScalePixelToAbs(1919, 1920), QmpAbsEvent.ScalePixelToAbs(5000, 1920));
+        Assert.AreEqual(QmpAbsEvent.MaxValue / 2, QmpAbsEvent.ScalePixelToAbs(0, 1));
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QmpAbsEvent(QmpInputAxis.X, -1));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QmpAbsEvent(QmpInputAxis.Y, 32768));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => QmpAbsEvent.ScalePixelToAbs(0, 0));
-        Assert.AreEqual(32767, QmpAbsEvent.ScalePixelToAbs(int.MaxValue, int.MaxValue));
-        Assert.AreEqual(0, QmpAbsEvent.ScalePixelToAbs(int.MinValue, 1));
+        Assert.AreEqual(QmpAbsEvent.MaxValue - 1, QmpAbsEvent.ScalePixelToAbs(int.MaxValue, int.MaxValue));
+        Assert.AreEqual(0, QmpAbsEvent.ScalePixelToAbs(int.MinValue, int.MaxValue));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QmpAbsEvent((QmpInputAxis)99, 0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QmpRelEvent((QmpInputAxis)99, 0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QmpButtonEvent((QmpInputButton)99, true));
@@ -125,4 +124,27 @@ public sealed class QmpInputEventsTests
         Assert.AreEqual(("alt", false), (((QmpKeyEvent)combo[4]).Key.QCode, ((QmpKeyEvent)combo[4]).Down));
         Assert.AreEqual(("ctrl", false), (((QmpKeyEvent)combo[5]).Key.QCode, ((QmpKeyEvent)combo[5]).Down));
     }
+
+    /// <summary>A guest gets the value of a tablet, from 0 to 32767, and scales it to its screen. These are the formulas of libinput and of Windows.</summary>
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(640)]
+    [DataRow(1280)]
+    [DataRow(1366)]
+    [DataRow(1920)]
+    [DataRow(2560)]
+    [DataRow(3840)]
+    [DataRow(7680)]
+    public void Pixel_is_the_same_in_the_guest(int size)
+    {
+        for (var pixel = 0; pixel < size; pixel++)
+        {
+            var value = QmpAbsEvent.ScalePixelToAbs(pixel, size);
+            Assert.AreEqual(pixel, (int)((long)value * size / 32768), "Linux");
+            Assert.AreEqual(pixel, (int)((long)value * 65535 / 32767 * size / 65536), "Windows");
+        }
+    }
+
+    [TestMethod]
+    public void Print_screen_is_the_key_that_a_keyboard_has() => Assert.AreEqual("print", QmpKeyMapper.NormalizeKeyName("PrintScreen"));
 }
