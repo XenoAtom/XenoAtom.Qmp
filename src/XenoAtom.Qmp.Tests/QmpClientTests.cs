@@ -237,12 +237,13 @@ public sealed class QmpClientTests
 
         await Assert.ThrowsExactlyAsync<TimeoutException>(() => client.ExecuteAsync("hang"));
 
+        // Without a timeout of its own, so that only the caller can end this one, also on a busy computer.
         using var callerCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => client.ExecuteAsync("hang", cancellationToken: callerCts.Token));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => client.ExecuteAsync("hang", null, Timeout.InfiniteTimeSpan, callerCts.Token));
 
         // Client must still be connected and functional after timeouts/cancellations.
         unblock.TrySetResult();
-        JsonElement pong = await client.ExecuteAsync("ping");
+        JsonElement pong = await client.ExecuteAsync("ping", null, TestTime.Limit);
         Assert.IsTrue(pong.GetProperty("pong").GetBoolean());
     }
 
