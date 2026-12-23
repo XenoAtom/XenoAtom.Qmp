@@ -19,7 +19,7 @@ It speaks QMP, the [machine protocol of QEMU](https://www.qemu.org/docs/master/i
 
 ## 📐 Requirements
 
-XenoAtom.Qmp targets `net11.0`. It is tested on Windows and Linux with QEMU 8.2 and 11.2. Most of it does not depend on the version of QEMU: pictures as PNG need 7.1.
+XenoAtom.Qmp targets `net11.0`. It is tested on Windows and Linux with QEMU 10.2 and 11.2. Most of it does not depend on the version of QEMU: pictures as PNG need 7.1.
 
 ```sh
 dotnet add package XenoAtom.Qmp

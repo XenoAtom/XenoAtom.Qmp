@@ -22,7 +22,7 @@ await foreach (var item in client.ReadEventsAsync(cancellationToken))
 | Event | |
 | :--- | :--- |
 | `STOP`, `RESUME` | The machine is paused, or goes on |
-| `RESET` | It restarts. `guest` in `Data` says whether the guest has asked for it. |
+| `RESET` | It restarts. `guest` in `Data` says whether the guest has asked for it. After `system_reset` there can be two: the firmware of a PC often restarts once more by itself. |
 | `POWERDOWN` | Somebody has pressed its power button |
 | `SHUTDOWN` | It is switched off, or QEMU ends |
 
