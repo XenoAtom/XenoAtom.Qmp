@@ -56,12 +56,16 @@ using (qemu)
         // The firmware restarts the machine then.
         await client.SendInputEventsAsync(QmpKeyMapper.CreateKeyCombo("ctrl", "alt", "delete"));
 
-        // It begins with what has happened until now, and ends with the connection.
+        // It begins with what has happened until now.
         await foreach (var item in client.ReadEventsAsync())
         {
-            Console.WriteLine($"{item.Timestamp:HH:mm:ss.fff} {item.Name} {item.Data}");
-            if (item.Name == "RESET") await client.QuitAsync();
+            Print(item);
+            if (item.Name == "RESET") break;
         }
+        await client.QuitAsync();
+
+        // The next loop goes on where the last one has stopped, and ends with the connection.
+        await foreach (var item in client.ReadEventsAsync()) Print(item);
         await qemu.WaitForExitAsync();
         return 0;
     }
@@ -80,3 +84,5 @@ using (qemu)
         if (!qemu.HasExited) qemu.Kill();
     }
 }
+
+static void Print(QmpEvent item) => Console.WriteLine($"{item.Timestamp:HH:mm:ss.fff} {item.Name} {item.Data}");
