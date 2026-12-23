@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    paths-ignore:
+    - '.alta/**'
+    - 'doc/**'
+    - 'img/**'
+    - 'readme.md'
+  pull_request:
+
+jobs:
+  build:
+    permissions:
+      id-token: write # NuGet trusted publishing
+      actions: write
+      contents: write # GitHub release
+    runs-on: 'ubuntu-latest'
+    steps:
+      - name: "Build, Test, Pack and Publish"
+        uses: xoofx/.github/.github/actions/dotnet-releaser-action@main
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+  checks:
+    runs-on: 'ubuntu-latest'
+    env:
+      QMP_LIVE_TESTS: 1 # Without QEMU, the tests fail here
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # MinVer reads the tags
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - name: QEMU
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - name: Tests with a real QEMU
+        run: dotnet test -c Release
+        working-directory: src
+      - name: Tests without runtime async
+        run: dotnet test -c Release -p:QmpRuntimeAsync=false
+        working-directory: src
+      - name: The whole library with NativeAOT
+        run: dotnet publish -c Release -r linux-x64 -o out/smoke src/XenoAtom.Qmp.AotSmoke && timeout 60 ./out/smoke/XenoAtom.Qmp.AotSmoke
+      - name: HelloQmp with NativeAOT and a real QEMU
+        run: dotnet publish -c Release -r linux-x64 -o out/hello samples/HelloQmp && timeout 60 ./out/hello/HelloQmp qemu-system-x86_64
+      - name: Package in a project of a user
+        run: dotnet run eng/PackageTest.cs
